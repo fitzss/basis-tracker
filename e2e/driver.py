@@ -1,19 +1,30 @@
-"""HTTP end-to-end checks of tracker v3 ("valun-circulating-credit/3") on a pure-credit basis_server.
+"""HTTP end-to-end checks of tracker v3.1 ("valun-circulating-credit/3", bound notes version 2) on a pure-credit
+basis_server.
 
 Covers GET /capabilities and GET /tracker/state (data.local_digest); the timestamp residues (995-999 reserved on
-POST /notes, 000-994 ordinary); bound notes at 997 with the issuer's prior acknowledgment; debt transfers at 999 with
-seven signatures, two of them the creditors' prior acknowledgments; set-offs at 998 with per-edge timestamps; the
-one-hour maximum age; bound-only edges; the error codes; and two attacks that version 3 refuses: the F-A
-amplification (the edges move between signing and submission) and the colluding-payer underpayment (a hidden note
-raises the new creditor's edge). Every refusal is also checked to change nothing.
+POST /notes, each refusal naming the operation its residue belongs to; 000-994 ordinary); bound notes at 997 with the
+issuer's prior acknowledgment, refused once older than one hour (novation_expired); debt transfers at 999 with seven
+signatures, two of them the creditors' prior acknowledgments, every slot tampered on its own, and the structural
+refusals (absent from-edge, amount 0, B == C, A in {B, C}); set-offs at 998 with per-edge timestamps, and the malformed
+ones (1 or 65 edges, a pair named twice, also at two timestamps, a self-edge, a zero decrease); the one-hour maximum
+age; bound-only edges; the error codes; and two attacks that version 3 refuses: the F-A amplification (the edges move
+between signing and submission) and the colluding-payer underpayment (a hidden note raises the new creditor's edge).
+Every refusal is also checked to change nothing. With --bin it finally starts the binary with pure_credit = true on
+stores seeded with a committed and with a pending on-chain total, and requires it to refuse: exit status 1, stderr
+starting 'refusing to start in pure_credit mode: ', nothing served.
 
-Run it one of two ways; it prints one line per check, then 'all checks passed' or 'N failed', and exits 0 or 1:
+Run it one of two ways; it prints one line per check, then 'N passed, N failed, N skipped' and 'all checks passed' or
+'N failed', and exits 0 or 1:
   PORT=3161 NFT=<64 hex> TOKEN=<64 hex> python3 driver.py
-      against a running pure-credit v3 tracker that serves token TOKEN (its notes use denomination token:TOKEN);
-  python3 driver.py --bin <v3 basis_server> [--port 3161] [--workdir /home/valun] [--keep]
+      against a running pure-credit v3 tracker that serves token TOKEN (its notes use denomination token:TOKEN); the
+      startup refusals need --bin and are skipped;
+  python3 driver.py --bin <v3 basis_server> [--port 3161] [--workdir /home/valun] [--keep] [--seed-tool <path>]
       writes an [ergo.scanner] config with `pure_credit = true` in a new scratch run folder under --workdir,
-      starts the tracker there, runs the checks, stops it and removes the folder (kept with --keep or when a
-      check fails).
+      starts the tracker there, runs the checks, stops it, runs the startup refusals on the same port, and removes the
+      folder (kept with --keep, when a check fails, or on any exception, and its path is printed).
+--seed-tool (or SEED_TOOL) is the basis_store example seed_onchain_confirmation (cargo build --release --offline
+-p basis_store --example seed_onchain_confirmation); without it, and without one in <dir of --bin>/examples/, the
+startup refusals are skipped (and reported as skipped).
 EXPECT_COMMIT=<sha> additionally requires GET /capabilities to report that build commit.
 All keys are throwaway keys generated for the run.
 """
@@ -22,17 +33,22 @@ import hashlib
 import os
 import re
 import shutil
+import subprocess
 import sys
 import time
 
+sys.dont_write_bytecode = True  # no __pycache__ in the worktree from the local imports below
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import basis as vb  # Valun's Basis signer (checked against Basis's own test vectors)
 import tracker as tk
 
 FAILS = []
 PASSED = [0]
+SKIPPED = []
 PORT = NFT = DENOM = None
 ORD = 500  # the millisecond part of the driver's ordinary notes
+MAX_AGE_MS = 3600000  # NOVATION_MAX_AGE_MS, for transfers, set-off edges and (bound notes version 2) bound notes
+REFUSAL_PREFIX = 'refusing to start in pure_credit mode: '
 
 TRANSFER_SLOTS = ['issuer_from', 'issuer_to', 'from_recipient_prior', 'from_recipient', 'from_recipient_to',
                   'to_recipient_prior', 'to_recipient']
@@ -46,12 +62,21 @@ def check(name, cond, detail=''):
         FAILS.append(name)
 
 
+def skip(name, why):
+    print(f'SKIP {name}  ({why})', flush=True)
+    SKIPPED.append(name)
+
+
 def call(method, path, body=None, raw=None):
     return tk.call(PORT, method, path, body, raw)
 
 
 def code(r):
     return r.get('code') if isinstance(r, dict) else None
+
+
+def message(r):
+    return r.get('error') if isinstance(r, dict) else None
 
 
 class Clock:
@@ -68,7 +93,7 @@ class Clock:
         return self.second * 1000 + ms
 
     def expired(self, ms):
-        """A timestamp two minutes past the one-hour maximum novation age."""
+        """A timestamp two minutes past the one-hour maximum age."""
         return (self.now_s - 3600 - 120) * 1000 + ms
 
     def future(self, ms):
@@ -160,18 +185,19 @@ def setoff(ts, edge_list, **extra):
     return call('POST', '/notes/setoff', dict({'denomination': DENOM, 'timestamp': ts, 'edges': edge_list}, **extra))
 
 
-def refused(name, resp, status, want_code, now_state, before_state):
+def refused(name, resp, status, want_code, now_state, before_state, word=None):
+    """`resp` is a refusal with this status and code (and, with `word`, a message containing it); nothing changed."""
     s, r = resp
-    check(name, s == status and code(r) == want_code, (s, r))
+    check(name, s == status and code(r) == want_code and (word is None or word in (message(r) or '')), (s, r))
     check('...and changes nothing', now_state() == before_state, (before_state, now_state()))
 
 
 def expected_capabilities(commit):
     return {'success': True, 'data': {
         'tracker': 'basis', 'build': 'valun-circulating-credit/3', 'commit': commit, 'pure_credit': True,
-        'reserved_ms': [995, 996, 997, 998, 999], 'bound_notes': {'ms': 997, 'version': 1},
+        'reserved_ms': [995, 996, 997, 998, 999], 'bound_notes': {'ms': 997, 'version': 2, 'max_age_ms': MAX_AGE_MS},
         'bound_only_edges': True,
-        'novation': {'max_age_ms': 3600000,
+        'novation': {'max_age_ms': MAX_AGE_MS,
                      'transfer': {'ms': 999, 'version': 3, 'signatures': TRANSFER_SLOTS},
                      'setoff': {'ms': 998, 'version': 3, 'max_edges': 64, 'per_edge_timestamps': True,
                                 'signatures_per_edge': ['issuer', 'recipient']}},
@@ -183,8 +209,8 @@ def capabilities_and_state():
     data = r.get('data') if isinstance(r, dict) else None
     commit = data.get('commit') if isinstance(data, dict) else None
     want = os.environ.get('EXPECT_COMMIT') or commit
-    check('GET /capabilities reports the exact v3 contract (pure_credit, no on-chain edges, novations enabled)',
-          s == 200 and r == expected_capabilities(want), (s, r))
+    check('GET /capabilities reports the exact v3.1 contract (bound notes version 2 with max_age_ms 3600000, '
+          'pure_credit, no on-chain edges, novations enabled)', s == 200 and r == expected_capabilities(want), (s, r))
     print(f'INFO capabilities commit: {commit}')
     if os.environ.get('EXPECT_COMMIT'):
         check('...built from the expected commit', commit == os.environ['EXPECT_COMMIT'], commit)
@@ -200,11 +226,16 @@ def residues(clk):
     a, b = Key('A1'), Key('B1')
     s, r = note(a, b, 100, clk.at(ORD))
     check('an ordinary note (A1->B1 100) is accepted', s == 201 and edge(a, b) == 100, (s, r))
+    operation = {995: 'reserved (exchange)', 996: 'reserved (triad compress)',
+                 998: 'reserved for set-offs (POST /notes/setoff)',
+                 999: 'reserved for debt transfers (POST /notes/transfer)'}
     for ms in (995, 996, 998, 999):
-        refused(f'POST /notes refuses a timestamp ending in {ms} ms (reserved_timestamp)', note(a, b, 110, clk.at(ms)),
-                400, 'reserved_timestamp', lambda: edge(a, b), 100)
-    refused('POST /notes refuses a 997 ms note without prior_signature (reserved_timestamp)',
-            note(a, b, 110, clk.at(997)), 400, 'reserved_timestamp', lambda: edge(a, b), 100)
+        refused(f'POST /notes refuses a timestamp ending in {ms} ms (reserved_timestamp), and the message names its '
+                f'operation ({operation[ms]})', note(a, b, 110, clk.at(ms)), 400, 'reserved_timestamp',
+                lambda: edge(a, b), 100, word=f'ending in {ms} ms are {operation[ms]}')
+    refused('POST /notes refuses a 997 ms note without prior_signature (reserved_timestamp: a bound note needs '
+            'prior_signature)', note(a, b, 110, clk.at(997)), 400, 'reserved_timestamp', lambda: edge(a, b), 100,
+            word='a bound note needs prior_signature')
     s, r = note(a, b, 110, clk.at(994))
     check('a note ending in 994 ms is ordinary and accepted', s == 201 and edge(a, b) == 110, (s, r))
     s, r = note(a, b, 120, clk.at(0))
@@ -213,11 +244,14 @@ def residues(clk):
 
 
 def bound_notes(clk, a, b):
-    c = Key('C1')
+    c, e, f = Key('C1'), Key('E1'), Key('F1')
     p = edge(a, b)  # 120
     ts = clk.at(ORD)
     refused('prior_signature on an ordinary (non-997) note is refused (invalid_request)',
             note(a, b, p + 10, ts, prior=a.sign(a, b, p, ts)), 400, 'invalid_request', lambda: edge(a, b), p)
+    refused('prior_total without prior_signature on a 997 ms note is refused (reserved_timestamp, not invalid_request)',
+            note(a, b, p + 10, clk.at(997), prior_total=p), 400, 'reserved_timestamp', lambda: edge(a, b), p,
+            word='a bound note needs prior_signature')
     refused('a bound note whose prior_total is not the stored total is refused (409 stale_prior)',
             bound(a, b, p - 1, p + 10, clk.at(997)), 409, 'stale_prior', lambda: edge(a, b), p)
     refused('a bound note whose prior acknowledgment covers another total is refused (invalid_prior_signature)',
@@ -248,6 +282,17 @@ def bound_notes(clk, a, b):
     s, r = note(a, b, p + 40, clk.at(ORD))
     check('a bound note does not make its edge bound-only: an ordinary note follows', s == 201
           and edge(a, b) == p + 40, (s, r))
+    # Bound notes version 2 (tracker v3.1): a bound note older than one hour is refused, like a novation.
+    refused('a first bound note older than one hour is refused (novation_expired)',
+            bound(a, e, 0, 5, clk.expired(997)), 400, 'novation_expired', lambda: edge(a, e), None)
+    s, r = note(a, f, 10, clk.expired(ORD) - 60000)  # ordinary notes have no maximum age
+    check('an ordinary note 63 minutes old is accepted (A1->F1 10): ordinary notes have no maximum age',
+          s == 201 and edge(a, f) == 10, (s, r))
+    refused('a bound note older than one hour on that edge is refused (novation_expired), even with the issuer\'s '
+            'acknowledgment of the stored total', bound(a, f, 10, 15, clk.expired(997)), 400, 'novation_expired',
+            lambda: edge(a, f), 10)
+    s, r = bound(a, f, 10, 15, clk.at(997))
+    check('a fresh bound note on the same edge is accepted (10 -> 15)', s == 201 and edge(a, f) == 15, (s, r))
 
 
 def transfers(clk):
@@ -292,6 +337,36 @@ def transfers(clk):
             'invalid_signature', ab_ac, (100, 20))
     refused('transferring more than A owes B is refused (invalid_transfer)',
             transfer(transfer_body(a, b, c, 100, 20, 101, t)), 400, 'invalid_transfer', ab_ac, (100, 20))
+    # The structural refusals (design §3.3 checks 1, 2 and 7).
+    lone = Key('B-absent')
+    refused('a transfer from an absent edge (A never owed B-absent) is refused (404 not_found)',
+            transfer(transfer_body(a, lone, c, 0, 20, 10, t)), 404, 'not_found', ab_ac, (100, 20))
+    refused('a transfer of amount 0 is refused (invalid_transfer)',
+            transfer(transfer_body(a, b, c, 100, 20, 0, t)), 400, 'invalid_transfer', ab_ac, (100, 20))
+    refused('a transfer whose old and new creditor are the same (B == C) is refused (invalid_transfer)',
+            transfer(transfer_body(a, b, b, 100, 100, 30, t)), 400, 'invalid_transfer', ab_ac, (100, 20))
+    refused('a transfer whose issuer is the old creditor (A == B) is refused (invalid_transfer)',
+            transfer(transfer_body(a, a, c, 100, 20, 30, t)), 400, 'invalid_transfer', ab_ac, (100, 20))
+    refused('a transfer whose issuer is the new creditor (A == C) is refused (invalid_transfer)',
+            transfer(transfer_body(a, b, a, 100, 20, 30, t)), 400, 'invalid_transfer', ab_ac, (100, 20))
+    # Every one of the seven signature slots tampered on its own, the other six honest: one bit flipped, and a
+    # signature by the slot's own signer over another total.
+    slot_message = {'issuer_from': (a, a, b, 70), 'issuer_to': (a, a, c, 50), 'from_recipient_prior': (b, a, b, 100),
+                    'from_recipient': (b, a, b, 70), 'from_recipient_to': (b, a, c, 50),
+                    'to_recipient_prior': (c, a, c, 20), 'to_recipient': (c, a, c, 50)}
+    for slot in TRANSFER_SLOTS:
+        field = slot + '_signature'
+        signer, issuer_, recipient_, total_ = slot_message[slot]
+        check(f'(the honest {slot} signature is {signer.name}\'s over {issuer_.name}->{recipient_.name} {total_})',
+              verifies(honest[field], signer, issuer_, recipient_, total_, t))
+        raw = bytes.fromhex(honest[field])
+        flipped = (raw[:-1] + bytes([raw[-1] ^ 1])).hex()
+        refused(f'the {slot} signature with one bit flipped is refused (invalid_signature)',
+                transfer(dict(honest, **{field: flipped})), 400, 'invalid_signature', ab_ac, (100, 20))
+        other = signer.sign(issuer_, recipient_, total_ + 1, t)
+        refused(f'the {slot} signature by {signer.name} over another total ({total_ + 1}) is refused '
+                f'(invalid_signature)', transfer(dict(honest, **{field: other})), 400, 'invalid_signature', ab_ac,
+                (100, 20))
     refused('a transfer older than one hour is refused (novation_expired)',
             transfer(transfer_body(a, b, c, 100, 20, 30, clk.expired(999))), 400, 'novation_expired', ab_ac, (100, 20))
     refused('a transfer in the future is refused (future_timestamp)',
@@ -394,33 +469,52 @@ def setoffs(clk):
     note(q, r_, 40, clk.at(ORD))
     note(r_, p, 30, clk.at(ORD))
     cycle = lambda: edges((p, q), (q, r_), (r_, p))
-    check('setup: the cycle P->Q 50, Q->R 40, R->P 30', cycle() == (50, 40, 30), cycle())
+    before = (50, 40, 30)
+    check('setup: the cycle P->Q 50, Q->R 40, R->P 30', cycle() == before, cycle())
     for ms in (999, 997, ORD):
         ts = clk.at(ms)
         refused(f'a set-off at a timestamp ending in {ms} ms is refused (invalid_setoff)',
                 setoff(ts, [sedge(p, q, 50, 30, ts), sedge(q, r_, 40, 30, ts), sedge(r_, p, 30, 30, ts)]),
-                400, 'invalid_setoff', cycle, (50, 40, 30))
+                400, 'invalid_setoff', cycle, before)
     ts_a = clk.at(998)
     full = [sedge(p, q, 50, 30, ts_a), sedge(q, r_, 40, 30, ts_a), sedge(r_, p, 30, 30, ts_a)]
     refused('a subset of the cycle\'s signatures (two edges) is refused: it does not balance (invalid_setoff)',
-            setoff(ts_a, full[:2]), 400, 'invalid_setoff', cycle, (50, 40, 30))
+            setoff(ts_a, full[:2]), 400, 'invalid_setoff', cycle, before)
     refused('a set-off that is not net-neutral for Q is refused (invalid_setoff)',
-            setoff(ts_a, [full[0], sedge(q, r_, 40, 20, ts_a), full[2]]), 400, 'invalid_setoff', cycle, (50, 40, 30))
+            setoff(ts_a, [full[0], sedge(q, r_, 40, 20, ts_a), full[2]]), 400, 'invalid_setoff', cycle, before)
+    # The malformed set-offs (design §3.4, kept from a00233d).
+    refused('a set-off with one edge is refused (invalid_setoff)', setoff(ts_a, full[:1]), 400, 'invalid_setoff',
+            cycle, before, word='at least two edges')
+    refused('a set-off with 65 edges is refused (invalid_setoff)', setoff(ts_a, [full[0]] * 65), 400,
+            'invalid_setoff', cycle, before, word='at most 64 edges')
+    halves = [sedge(p, q, 50, 10, ts_a), sedge(q, r_, 40, 20, ts_a), sedge(r_, p, 30, 20, ts_a)]
+    refused('a set-off naming the pair P->Q twice at one timestamp is refused (invalid_setoff)',
+            setoff(ts_a, [halves[0], halves[0]] + halves[1:]), 400, 'invalid_setoff', cycle, before,
+            word='more than once')
+    ts_d = clk.at(998)
+    refused('the pair P->Q twice at two per-edge timestamps, each copy validly signed and the request balanced '
+            'otherwise, is refused (invalid_setoff)', setoff(ts_a, [halves[0], sedge(p, q, 50, 10, ts_d, own=True)]
+                                                                + halves[1:]), 400, 'invalid_setoff', cycle, before,
+            word='more than once')
+    refused('a set-off with a self-edge is refused (invalid_setoff)',
+            setoff(ts_a, [sedge(p, p, 10, 5, ts_a), sedge(q, r_, 40, 5, ts_a)]), 400, 'invalid_setoff', cycle, before,
+            word='must differ')
+    refused('a set-off with a zero decrease is refused (invalid_setoff)',
+            setoff(ts_a, [sedge(p, q, 50, 0, ts_a), sedge(q, r_, 40, 0, ts_a), sedge(r_, p, 30, 0, ts_a)]), 400,
+            'invalid_setoff', cycle, before, word='must be positive')
     s, r = setoff(ts_a, full, memo='unknown field')
-    check('a set-off with an unknown top-level field is refused (422)', s == 422 and cycle() == (50, 40, 30), (s, r))
+    check('a set-off with an unknown top-level field is refused (422)', s == 422 and cycle() == before, (s, r))
     s, r = setoff(ts_a, [dict(full[0], memo='unknown field')] + full[1:])
-    check('a set-off edge with an unknown field is refused (422)', s == 422 and cycle() == (50, 40, 30), (s, r))
+    check('a set-off edge with an unknown field is refused (422)', s == 422 and cycle() == before, (s, r))
     old = clk.expired(998)
     refused('a set-off edge older than one hour is refused (novation_expired)',
-            setoff(ts_a, full[:2] + [sedge(r_, p, 30, 30, old, own=True)]), 400, 'novation_expired', cycle,
-            (50, 40, 30))
+            setoff(ts_a, full[:2] + [sedge(r_, p, 30, 30, old, own=True)]), 400, 'novation_expired', cycle, before)
     fut = clk.future(998)
     refused('a set-off edge in the future is refused (future_timestamp)',
-            setoff(ts_a, full[:2] + [sedge(r_, p, 30, 30, fut, own=True)]), 400, 'future_timestamp', cycle,
-            (50, 40, 30))
+            setoff(ts_a, full[:2] + [sedge(r_, p, 30, 30, fut, own=True)]), 400, 'future_timestamp', cycle, before)
     refused('a set-off edge signed by a stranger is refused (invalid_signature)',
             setoff(ts_a, full[:2] + [dict(full[2], recipient_signature=q.sign(r_, p, 0, ts_a))]), 400,
-            'invalid_signature', cycle, (50, 40, 30))
+            'invalid_signature', cycle, before)
     ts_b = clk.at(998)
     moved = sedge(r_, p, 30, 30, ts_b, own=True)  # R->P re-signed on its own, at a newer timestamp
     s, r = setoff(ts_a, full[:2] + [moved])
@@ -479,7 +573,45 @@ def run_checks(port, nft_hex, token):
     s, r = call('GET', '/tracker/state')
     digest1 = ((r.get('data') if isinstance(r, dict) else None) or {}).get('local_digest')
     check('the state digest moved', s == 200 and isinstance(digest1, str) and digest1 != digest0, (digest0, digest1))
-    print(f'{PASSED[0]} passed, {len(FAILS)} failed')
+
+
+def startup_refusals(binary, run, port, token, seed_tool):
+    """design §3.7: with pure_credit = true the binary refuses to start on a store with an on-chain total. Each store is
+    seeded by `seed_tool` in its own folder under the run folder; the port must be free (nothing else may answer)."""
+    print(f'INFO startup refusals with seed tool {seed_tool}')
+    for kind in ('committed', 'pending'):
+        folder = os.path.join(run, f'onchain-{kind}')
+        tk.write_config(folder, 'scanner', port, token)  # [server] pure_credit = true
+        p = subprocess.run([seed_tool, os.path.join(folder, 'data'), kind], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        out = p.stdout.decode(errors='replace').strip()
+        check(f'the seed tool writes a store with a {kind} on-chain total ({out[:90]})', p.returncode == 0, out)
+        if p.returncode != 0:
+            continue
+        if tk.port_open(port):
+            raise RuntimeError(f'something already listens on 127.0.0.1:{port}')
+        try:
+            r = subprocess.run([binary], cwd=folder, env={'HOME': folder, 'PATH': '/usr/bin:/bin', 'RUST_LOG': 'info'},
+                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
+            rc, err, log = r.returncode, r.stderr.decode(errors='replace'), r.stdout.decode(errors='replace')
+        except subprocess.TimeoutExpired:  # subprocess.run kills the child
+            rc, err, log = None, '', 'still running after 30 s'
+        with open(os.path.join(folder, 'server.log'), 'w') as f:
+            f.write(log + '\n===== stderr\n' + err)
+        check(f'pure_credit = true on a store with a {kind} on-chain total: the binary exits 1 and stderr starts with '
+              f'{REFUSAL_PREFIX!r}', rc == 1 and err.startswith(REFUSAL_PREFIX), (rc, err[:300], log[-300:]))
+        check('...naming the stored on-chain total, and it served nothing',
+              '1 stored confirmation record(s) carry a committed or pending on-chain total' in err
+              and not tk.port_open(port), err[:300])
+
+
+def default_seed_tool(binary):
+    path = os.path.join(os.path.dirname(os.path.abspath(binary)), 'examples', 'seed_onchain_confirmation')
+    return path if os.access(path, os.X_OK) else None
+
+
+def summary():
+    print(f'{PASSED[0]} passed, {len(FAILS)} failed, {len(SKIPPED)} skipped')
     print(f'{len(FAILS)} failed' if FAILS else 'all checks passed')
     return 1 if FAILS else 0
 
@@ -490,33 +622,51 @@ def main():
     ap.add_argument('--port', type=int, default=3161)
     ap.add_argument('--workdir', default='/home/valun')
     ap.add_argument('--keep', action='store_true', help='keep the scratch run folder')
+    ap.add_argument('--seed-tool', default=os.environ.get('SEED_TOOL'),
+                    help='the basis_store example seed_onchain_confirmation, for the startup refusals')
     a = ap.parse_args()
     if not a.bin:
         if not all(os.environ.get(k) for k in ('PORT', 'NFT', 'TOKEN')):
             ap.error('give --bin, or PORT, NFT and TOKEN of a running pure-credit v3 tracker')
-        return run_checks(int(os.environ['PORT']), os.environ['NFT'], os.environ['TOKEN'])
+        run_checks(int(os.environ['PORT']), os.environ['NFT'], os.environ['TOKEN'])
+        skip('the pure_credit startup refusals', 'they start the binary themselves: give --bin')
+        return summary()
     with open(a.bin, 'rb') as f:
         print(f'INFO binary {a.bin} sha256 {hashlib.sha256(f.read()).hexdigest()}')
+    seed_tool = a.seed_tool or default_seed_tool(a.bin)
     stamp = time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())
     run = os.path.join(os.path.abspath(a.workdir), f'basis-v3-e2e-{stamp}-{os.getpid()}')
     os.makedirs(run)  # a new folder: never one another process uses
-    token = hashlib.sha256(b'valun-pilot-credit/1').hexdigest()  # Valun's pilot credit unit (PILOT_TOKEN_ID)
-    nft = tk.write_config(run, 'scanner', a.port, token)
-    print(f'INFO run folder {run}, port {a.port}, tracker NFT {nft}, layout scanner, pure_credit = true')
-    tr = tk.Tracker(a.bin, run, a.port)
+    ok, tr = False, None
     try:
-        rc = run_checks(a.port, nft, token)
-    finally:
+        token = hashlib.sha256(b'valun-pilot-credit/1').hexdigest()  # Valun's pilot credit unit (PILOT_TOKEN_ID)
+        nft = tk.write_config(run, 'scanner', a.port, token)
+        print(f'INFO run folder {run}, port {a.port}, tracker NFT {nft}, layout scanner, pure_credit = true')
+        tr = tk.Tracker(a.bin, run, a.port)
+        run_checks(a.port, nft, token)
         code_ = tr.stop()
+        tr = None
         print(f'INFO tracker stopped (exit status {code_})')
-        if FAILS:
-            print('INFO last lines of the tracker log:\n' + tk._tail(tr.log, 40))
-        if a.keep or FAILS:
-            print(f'INFO kept {run}')
+        if seed_tool:
+            startup_refusals(a.bin, run, a.port, token, seed_tool)
+        else:
+            skip('the pure_credit startup refusals', 'no seed tool: give --seed-tool or SEED_TOOL')
+        ok = True
+    finally:
+        if tr is not None:
+            try:
+                print(f'INFO tracker stopped (exit status {tr.stop()})')
+            except Exception as e:  # keep the folder: the process may still use it
+                ok = False
+                print(f'INFO could not stop the tracker: {e}')
+        if FAILS or not ok:
+            print('INFO last lines of the tracker log:\n' + tk._tail(os.path.join(run, 'server.log'), 40))
+        if a.keep or FAILS or not ok:
+            print(f'INFO kept {run}' + ('' if ok else ' (the run did not finish)'), flush=True)
         else:
             shutil.rmtree(run)
             print(f'INFO removed {run}')
-    return rc
+    return summary()
 
 
 if __name__ == '__main__':

@@ -44,6 +44,7 @@ import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.dont_write_bytecode = True  # no __pycache__ in the worktree from the local imports below
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.environ.get('SIGNER_DIR') or HERE)
 import basis as vb  # Valun's Basis signer (checked against Basis's own test vectors)
