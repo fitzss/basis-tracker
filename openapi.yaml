@@ -1613,7 +1613,10 @@ components:
         timestamp:
           type: integer
           format: uint64
-          description: New timestamp for both edges (must be newer than both current ones)
+          description: >-
+            New timestamp for both edges (must be newer than both current ones
+            and end in 995 ms, the exchange residue, which POST /notes refuses;
+            another residue is a 400 "Invalid exchange")
         issuer_from_signature:
           type: string
           description: Issuer signature over the from-edge's new message (hex, 130 chars)

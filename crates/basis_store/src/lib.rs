@@ -572,10 +572,11 @@ struct TransferPlan {
 /// for the whole roadmap. Every operation signs standard note messages, so a
 /// signature is told apart only by the residue of its timestamp: each kind of
 /// operation uses its own residue, and POST /notes refuses the residues of the
-/// other operations. A raised edge's issuer signature from a transfer is a valid
-/// note message on its own; its residue keeps it from being submitted through
-/// POST /notes, which would raise that edge without the matching decrease, and
-/// keeps one operation's signatures out of every other operation.
+/// other operations. A raised edge's issuer signature from a transfer or an
+/// exchange is a valid note message on its own; its residue keeps it from being
+/// submitted through POST /notes, which would raise that edge without the
+/// matching decrease, and keeps one operation's signatures out of every other
+/// operation.
 ///
 /// | residue | operation |
 /// |---|---|
@@ -583,7 +584,7 @@ struct TransferPlan {
 /// | 998 | multilateral set-off (POST /notes/setoff) |
 /// | 997 | bound note (POST /notes with the issuer's prior acknowledgment) |
 /// | 996 | triad compress (reserved, not implemented) |
-/// | 995 | exchange (reserved, not implemented) |
+/// | 995 | cross-denomination exchange (POST /notes/exchange) |
 /// | 000-994 | ordinary note (POST /notes) |
 pub const TRANSFER_TS_MS: u64 = 999;
 /// Residue of a multilateral set-off's timestamp (see [`TRANSFER_TS_MS`]).
@@ -592,7 +593,8 @@ pub const SETOFF_TS_MS: u64 = 998;
 pub const BOUND_NOTE_TS_MS: u64 = 997;
 /// Residue reserved for a triad compress (not implemented; refused by POST /notes).
 pub const COMPRESS_TS_MS: u64 = 996;
-/// Residue reserved for an exchange (not implemented; refused by POST /notes).
+/// Residue of a cross-denomination exchange's timestamp (POST /notes/exchange
+/// requires it; refused by POST /notes).
 pub const EXCHANGE_TS_MS: u64 = 995;
 /// The lowest reserved residue: residues `RESERVED_FROM_MS..=999` are never
 /// ordinary notes, and ordinary notes use 000-994.
@@ -616,6 +618,11 @@ pub fn is_setoff_timestamp(timestamp: u64) -> bool {
 /// Does `timestamp` have the bound-note residue (997 ms)?
 pub fn is_bound_note_timestamp(timestamp: u64) -> bool {
     timestamp % 1000 == BOUND_NOTE_TS_MS
+}
+
+/// Does `timestamp` have the exchange residue (995 ms)?
+pub fn is_exchange_timestamp(timestamp: u64) -> bool {
+    timestamp % 1000 == EXCHANGE_TS_MS
 }
 
 /// The maximum age of a novation's or a bound note's timestamp, in
@@ -2038,6 +2045,11 @@ impl TrackerStateManager {
     /// its confirmation record are committed in one fjall batch — they land
     /// together or not at all, so a storage failure mid-exchange cannot leave the
     /// from-edge reduced without the exchange staged.
+    ///
+    /// TIMESTAMP: it must end in 995 ms, the exchange residue
+    /// [`EXCHANGE_TS_MS`] (`InvalidExchange`), which POST /notes refuses, so the
+    /// staged issuer-signed to-edge note cannot be applied as an ordinary note
+    /// before phase 2.
     #[allow(clippy::too_many_arguments)]
     pub fn exchange_debt(
         &mut self,
@@ -2062,6 +2074,12 @@ impl TrackerStateManager {
         if from_amount == 0 || to_amount == 0 {
             return Err(NoteError::InvalidExchange(
                 "exchange amounts must be positive".to_string(),
+            ));
+        }
+        if !is_exchange_timestamp(timestamp) {
+            return Err(NoteError::InvalidExchange(
+                "the exchange timestamp must end in 995 ms (the exchange timestamp residue)"
+                    .to_string(),
             ));
         }
 

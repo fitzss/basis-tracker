@@ -1460,11 +1460,11 @@ mod multi_denomination_tests {
             )
             .unwrap();
 
-        // Exchange 30 ERG for 40 TOKEN_A at timestamp 2000.
+        // Exchange 30 ERG for 40 TOKEN_A at timestamp 1995 (exchanges end in 995 ms).
         let sign_as = |secret: &[u8; 32], msg: &[u8], pk: &[u8; 33]| {
             crate::schnorr::schnorr_sign(msg, secret, pk).unwrap()
         };
-        let ts = 2000u64;
+        let ts = 1995u64;
         let msg_from =
             crate::schnorr::signing_message(&issuer, &recipient, &DenomKey::Erg, 70, ts, &NFT);
         let msg_to = crate::schnorr::signing_message(
@@ -1577,7 +1577,7 @@ mod multi_denomination_tests {
 
         // Creditor consent is required: a bad recipient signature is rejected and
         // nothing moves.
-        let ts2 = 2001u64;
+        let ts2 = 2995u64;
         let msg_from2 =
             crate::schnorr::signing_message(&issuer, &recipient, &DenomKey::Erg, 60, ts2, &NFT);
         let msg_to2 = crate::schnorr::signing_message(
@@ -1666,7 +1666,7 @@ mod multi_denomination_tests {
             )
             .unwrap();
 
-        let ts = 2000u64;
+        let ts = 1995u64;
         let msg_from =
             crate::schnorr::signing_message(&issuer, &recipient, &DenomKey::Erg, 70, ts, &NFT);
         let msg_to = crate::schnorr::signing_message(
@@ -1820,7 +1820,7 @@ mod multi_denomination_tests {
 
     /// Shared setup for the issue #17 phase-2 tests: add an ERG note (100) and
     /// a TOKEN_A note (50), then stage an exchange of 30 ERG for 40 TOKEN_A at
-    /// timestamp 2000. Returns the manager, both pubkeys, and the staged
+    /// timestamp 1995. Returns the manager, both pubkeys, and the staged
     /// record's from-edge note key.
     fn stage_exchange() -> (TrackerStateManager, [u8; 33], [u8; 33], [u8; 32]) {
         let mut manager = TrackerStateManager::new_with_temp_storage();
@@ -1850,7 +1850,7 @@ mod multi_denomination_tests {
             )
             .unwrap();
 
-        let ts = 2000u64;
+        let ts = 1995u64;
         let msg_from =
             crate::schnorr::signing_message(&issuer, &recipient, &DenomKey::Erg, 70, ts, &NFT);
         let msg_to = crate::schnorr::signing_message(
@@ -2021,7 +2021,7 @@ mod multi_denomination_tests {
         let digest_before = manager.get_state().avl_root_digest;
         let confirmations_before = manager.all_confirmations();
 
-        let ts = 2000u64;
+        let ts = 1995u64;
         let msg_from =
             crate::schnorr::signing_message(&issuer, &recipient, &DenomKey::Erg, 70, ts, &NFT);
         let msg_to = crate::schnorr::signing_message(
@@ -2203,7 +2203,7 @@ mod multi_denomination_tests {
         let digest_before = manager.get_state().avl_root_digest;
         manager.fail_tree_rebuild = true;
 
-        let ts = 2000u64;
+        let ts = 1995u64;
         let msg_from =
             crate::schnorr::signing_message(&issuer, &recipient, &DenomKey::Erg, 70, ts, &NFT);
         let msg_to = crate::schnorr::signing_message(
@@ -2492,7 +2492,7 @@ mod multi_denomination_tests {
         let (mut manager, issuer, recipient, _staged_key) = stage_exchange();
 
         // A second exchange for the same pair is rejected while one is staged.
-        let ts2 = 2001u64;
+        let ts2 = 2995u64;
         let msg_from2 =
             crate::schnorr::signing_message(&issuer, &recipient, &DenomKey::Erg, 60, ts2, &NFT);
         let msg_to2 = crate::schnorr::signing_message(
@@ -2594,7 +2594,7 @@ mod multi_denomination_tests {
                     None,
                 )
                 .unwrap();
-            let ts = 2000u64;
+            let ts = 1995u64;
             let msg_from =
                 crate::schnorr::signing_message(&issuer, &recipient, &DenomKey::Erg, 70, ts, &NFT);
             let msg_to = crate::schnorr::signing_message(
@@ -2708,7 +2708,7 @@ mod multi_denomination_tests {
 
         // Stage the exchange: the live from-edge drops to 70 while the
         // committed value stays 100.
-        let ts = 2000u64;
+        let ts = 1995u64;
         let msg_from =
             crate::schnorr::signing_message(&issuer, &recipient, &DenomKey::Erg, 70, ts, &NFT);
         let msg_to = crate::schnorr::signing_message(
@@ -3420,7 +3420,7 @@ mod debt_transfer_tests {
             let (a, r) = (pubkey(&A), pubkey(&creditor));
             m.add_note(&a, &IouNote::create_and_sign(r, 50, base() + 1002, &A, &NFT, DenomKey::Erg).unwrap(), None)
                 .unwrap();
-            let ts = base() + 1500;
+            let ts = base() + 1995;
             let sig = |secret: &[u8; 32], d: &DenomKey, total: u64| {
                 let msg = crate::schnorr::signing_message(&a, &r, d, total, ts, &NFT);
                 crate::schnorr::schnorr_sign(&msg, secret, &pubkey(secret)).unwrap()
@@ -4218,7 +4218,7 @@ mod setoff_tests {
             let (i, r) = (pk(&issuer), pk(&creditor));
             m.add_note(&i, &IouNote::create_and_sign(r, 50, base() + 1003, &issuer, &NFT, DenomKey::Erg).unwrap(), None)
                 .unwrap();
-            let xts = base() + 1500;
+            let xts = base() + 1995;
             let sig = |secret: &[u8; 32], denomination: &DenomKey, total: u64| {
                 let msg = crate::schnorr::signing_message(&i, &r, denomination, total, xts, &NFT);
                 crate::schnorr::schnorr_sign(&msg, secret, &pk(secret)).unwrap()
@@ -5089,7 +5089,7 @@ mod pure_credit_startup_tests {
         assert!(before.iter().all(Option::is_some));
 
         // Phase 1: A->B ERG falls from 100 to 90; the token increase (40 -> 50) is staged.
-        let xts = base() + 1500;
+        let xts = base() + 1995;
         let sig = |secret: &[u8; 32], denomination: &DenomKey, total: u64| {
             let msg = crate::schnorr::signing_message(&pk(&A), &pk(&B), denomination, total, xts, &NFT);
             crate::schnorr::schnorr_sign(&msg, secret, &pk(secret)).unwrap()
@@ -5556,7 +5556,8 @@ mod prior_ack_regression_tests {
 /// exchange used to write the staged to-edge note at its staging timestamp without comparing it with the edge's
 /// current one; it now cancels the exchange when the to-edge was written at or after that timestamp. Every write
 /// path refuses a timestamp that is not later than the edge's stored one, and so does the guard each path calls
-/// right before its storage commit. Exchanges here use the exchange residue 995.
+/// right before its storage commit. An exchange's timestamp must end in 995 ms (the exchange residue, which POST
+/// /notes refuses); the exchanges here use it.
 #[cfg(test)]
 mod timestamp_monotonicity_tests {
     use crate::{
@@ -5826,5 +5827,40 @@ mod timestamp_monotonicity_tests {
         // Another denomination or another creditor is another edge.
         assert!(m.require_later_timestamp(&pk(&A), &note(&A, &B, TOKEN, 20, at(1000))).is_ok());
         assert!(m.require_later_timestamp(&pk(&A), &note(&A, &C, ERG, 20, at(1000))).is_ok());
+    }
+
+    #[test]
+    fn an_exchange_timestamp_must_end_in_995_ms_and_its_staged_to_edge_note_is_no_ordinary_note() {
+        // Exchanges use the exchange residue 995 (EXCHANGE_TS_MS), which POST /notes refuses, so the issuer's staged
+        // to-edge note cannot be applied as an ordinary note while the from-edge decrease awaits its tracker box.
+        // An exchange at any other residue is refused (InvalidExchange) and changes nothing.
+        let mut m = TrackerStateManager::new_with_temp_storage();
+        add(&mut m, &A, &C, ERG, 100, at(1000));
+        add(&mut m, &A, &C, TOKEN, 50, at(1001));
+        let digest = m.get_state().avl_root_digest;
+        for ms in [0, 500, 994, 996, 997, 998, 999] {
+            let r = exchange(&mut m, at(2000 + ms));
+            assert!(
+                matches!(&r, Err(NoteError::InvalidExchange(msg)) if msg.contains("995 ms")),
+                "residue {}: {:?}",
+                ms,
+                r
+            );
+        }
+        assert_eq!(m.get_state().avl_root_digest, digest);
+        assert!(m.list_pending_exchanges(None, None).unwrap().is_empty());
+        assert_eq!((state(&m, &A, &C, ERG), state(&m, &A, &C, TOKEN)), ((100, at(1000)), (50, at(1001))));
+        // At 995 the exchange is staged; its issuer-signed to-edge note is refused by POST /notes and update_note.
+        let xts = at(2995);
+        exchange(&mut m, xts).unwrap();
+        let to_note = IouNote::new(pk(&C), 90, 0, xts, sign(&A, &A, &C, TOKEN, 90, xts), NFT, TOKEN);
+        let r = m.add_note(&pk(&A), &to_note, None);
+        assert!(matches!(r, Err(NoteError::ReservedTimestamp)), "POST /notes: {:?}", r);
+        let r = m.update_note(&pk(&A), &to_note);
+        assert!(matches!(r, Err(NoteError::ReservedTimestamp)), "update_note: {:?}", r);
+        assert_eq!(state(&m, &A, &C, TOKEN), (50, at(1001)));
+        // The to-edge increase applies in phase 2 only.
+        assert_eq!(phase_two(&mut m), (1, 0));
+        assert_eq!((state(&m, &A, &C, ERG), state(&m, &A, &C, TOKEN)), ((70, xts), (90, xts)));
     }
 }

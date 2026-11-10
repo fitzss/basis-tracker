@@ -116,7 +116,8 @@ pub struct ExchangeNotesRequest {
     pub from_amount: u64,
     pub to_denomination: String,
     pub to_amount: u64,
-    /// New timestamp for both edges; must be newer than both edges' current ones.
+    /// New timestamp for both edges; must be newer than both edges' current ones
+    /// and end in 995 ms (the exchange residue, which POST /notes refuses).
     pub timestamp: u64,
     /// Issuer signature over the from-edge's new note message (hex, 65 bytes)
     pub issuer_from_signature: String,

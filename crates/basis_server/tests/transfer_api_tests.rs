@@ -649,7 +649,7 @@ async fn a_staged_exchange_is_a_conflict() {
     let token = DenomKey::Token(TOKEN);
     let token_note = IouNote::create_and_sign(pk(&B), 5, at_residue(base, 3), &A, &nft(), token).unwrap();
     t.add_note_directly(&A, token_note).await;
-    let xts = at_residue(base + 1_000, 500);
+    let xts = at_residue(base + 1_000, 995);
     let (response_tx, rx) = tokio::sync::oneshot::channel();
     t.state
         .tx

@@ -1986,9 +1986,10 @@ mod redemption_api_tests {
         // to-edge increase.
         add_tracker_reserve(&state, &issuer_hex, 500_000_000).await;
 
-        // Exchange 30 ERG -> 90 USE at ts 2000. Both parties sign both edges' new
-        // messages: from-edge new total 70 ERG, to-edge new total 140 USE.
-        let ts = 2000u64;
+        // Exchange 30 ERG -> 90 USE at ts 1995 (exchange timestamps end in 995 ms).
+        // Both parties sign both edges' new messages: from-edge new total 70 ERG,
+        // to-edge new total 140 USE.
+        let ts = 1995u64;
         let erg = basis_store::DenomKey::Erg;
         let tok = basis_store::DenomKey::Token(hex::decode(token_id).unwrap().try_into().unwrap());
         let msg_from = basis_store::schnorr::signing_message(
@@ -2075,7 +2076,8 @@ mod redemption_api_tests {
         assert_eq!(pending[0].cancel_reason, None);
 
         // Creditor consent is required: reuse the same request with the recipient's
-        // from-edge signature replaced by an issuer-signed one.
+        // from-edge signature replaced by an issuer-signed one (at the next
+        // exchange timestamp, so the residue check passes).
         let bad_request = basis_server::models::ExchangeNotesRequest {
             issuer_pubkey: issuer_hex,
             recipient_pubkey: recipient_hex,
@@ -2083,7 +2085,7 @@ mod redemption_api_tests {
             from_amount: 10,
             to_denomination: format!("token:{}", token_id),
             to_amount: 10,
-            timestamp: ts + 1,
+            timestamp: ts + 1000,
             issuer_from_signature: sign(&issuer_secret, &msg_from, &issuer_pubkey),
             recipient_from_signature: sign(&issuer_secret, &msg_from, &issuer_pubkey), // wrong signer
             issuer_to_signature: sign(&issuer_secret, &msg_to, &issuer_pubkey),
@@ -2177,7 +2179,7 @@ mod redemption_api_tests {
         // satisfy the token edge (finding #4 semantics, #8 wiring).
         add_tracker_reserve(&state, &issuer_hex, 10_000_000_000).await;
 
-        let ts = 2000u64;
+        let ts = 1995u64;
         let erg = basis_store::DenomKey::Erg;
         let msg_from = basis_store::schnorr::signing_message(
             &issuer_pubkey,
@@ -2308,7 +2310,7 @@ mod redemption_api_tests {
         // phase 2 observes its box on-chain before applying the staged increase.
         add_tracker_reserve(&state, &issuer_hex, 500_000_000).await;
 
-        let ts = 2000u64;
+        let ts = 1995u64;
         let erg = basis_store::DenomKey::Erg;
         let msg_from = basis_store::schnorr::signing_message(
             &issuer_pubkey,
