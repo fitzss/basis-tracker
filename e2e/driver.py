@@ -1,14 +1,18 @@
-"""HTTP end-to-end checks of tracker v3.1 ("valun-circulating-credit/3", bound notes version 2) on a pure-credit
-basis_server.
+"""HTTP end-to-end checks of tracker v3.2 ("valun-circulating-credit/4": bound notes version 3, transfer version 4,
+prior acknowledgments over "basis/prior-ack/1") on a pure-credit basis_server.
 
 Covers GET /capabilities and GET /tracker/state (data.local_digest); the timestamp residues (995-999 reserved on
 POST /notes, each refusal naming the operation its residue belongs to; 000-994 ordinary); bound notes at 997 with the
-issuer's prior acknowledgment, refused once older than one hour (novation_expired); debt transfers at 999 with seven
-signatures, two of them the creditors' prior acknowledgments, every slot tampered on its own, and the structural
+issuer's prior acknowledgment PA(I,R,P,p,ts) of the edge's stored total and timestamp, refused once older than one
+hour (novation_expired); debt transfers at 999 with seven signatures, two of them the creditors' prior
+acknowledgments PA(A,B,X,p,T) and PA(A,C,Y,q,T), the optional diagnostic prior totals and timestamps, every slot
+tampered on its own, the version-3 acknowledgments (note messages) refused, and the structural
 refusals (absent from-edge, amount 0, B == C, A in {B, C}); set-offs at 998 with per-edge timestamps, and the malformed
 ones (1 or 65 edges, a pair named twice, also at two timestamps, a self-edge, a zero decrease); the one-hour maximum
 age; bound-only edges; the error codes; and two attacks that version 3 refuses: the F-A amplification (the edges move
-between signing and submission) and the colluding-payer underpayment (a hidden note raises the new creditor's edge).
+between signing and submission) and the colluding-payer underpayment (a hidden note raises the new creditor's edge);
+and the two that version 4 / bound notes version 3 refuse (audit VS-1, readiness R-17): a retry built on the same
+prior state applies after the edges returned to the acknowledged totals (a transfer, and a bound note).
 Every refusal is also checked to change nothing. With --bin it finally starts the binary with pure_credit = true on
 stores seeded with a committed and with a pending on-chain total, and requires it to refuse: exit status 1, stderr
 starting 'refusing to start in pure_credit mode: ', nothing served.
@@ -40,6 +44,7 @@ import time
 sys.dont_write_bytecode = True  # no __pycache__ in the worktree from the local imports below
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import basis as vb  # Valun's Basis signer (checked against Basis's own test vectors)
+import prior_ack as pa  # the tracker v3.2 prior-acknowledgment message (checked against the shared fixed vector)
 import tracker as tk
 
 FAILS = []
@@ -47,7 +52,8 @@ PASSED = [0]
 SKIPPED = []
 PORT = NFT = DENOM = None
 ORD = 500  # the millisecond part of the driver's ordinary notes
-MAX_AGE_MS = 3600000  # NOVATION_MAX_AGE_MS, for transfers, set-off edges and (bound notes version 2) bound notes
+MAX_AGE_MS = 3600000  # NOVATION_MAX_AGE_MS, for transfers, set-off edges and bound notes (since version 2)
+PRIOR_ACK = 'basis/prior-ack/1'  # the tag of the prior-acknowledgment message (tracker v3.2)
 REFUSAL_PREFIX = 'refusing to start in pure_credit mode: '
 
 TRANSFER_SLOTS = ['issuer_from', 'issuer_to', 'from_recipient_prior', 'from_recipient', 'from_recipient_to',
@@ -111,12 +117,22 @@ class Key:
         """This key's signature over the standard note message M(issuer, recipient, total, ts)."""
         return vb.sign(vb.note_message(issuer.pk, recipient.pk, total, ts, NFT, DENOM), self.secret, self.pk).hex()
 
+    def ack(self, issuer, recipient, prior_total, prior_ts, ts):
+        """This key's prior acknowledgment PA(issuer, recipient, prior_total, prior_ts, ts) (tracker v3.2)."""
+        msg = pa.prior_ack_message(issuer.pk, recipient.pk, prior_total, prior_ts, ts, NFT, DENOM)
+        return vb.sign(msg, self.secret, self.pk).hex()
+
 
 def verifies(sig_hex, signer, issuer, recipient, total, ts):
     return vb.verify(bytes.fromhex(sig_hex), vb.note_message(issuer.pk, recipient.pk, total, ts, NFT, DENOM), signer.pk)
 
 
-def note(issuer, recipient, total, ts, signature=None, prior=None, prior_total=None):
+def verifies_ack(sig_hex, signer, issuer, recipient, prior_total, prior_ts, ts):
+    msg = pa.prior_ack_message(issuer.pk, recipient.pk, prior_total, prior_ts, ts, NFT, DENOM)
+    return vb.verify(bytes.fromhex(sig_hex), msg, signer.pk)
+
+
+def note(issuer, recipient, total, ts, signature=None, prior=None, prior_total=None, prior_timestamp=None):
     body = {'issuer_pubkey': issuer.hex, 'recipient_pubkey': recipient.hex, 'amount': total, 'timestamp': ts,
             'signature': signature or issuer.sign(issuer, recipient, total, ts), 'tracker_nft_id': NFT.hex(),
             'denomination': DENOM}
@@ -124,13 +140,20 @@ def note(issuer, recipient, total, ts, signature=None, prior=None, prior_total=N
         body['prior_signature'] = prior
     if prior_total is not None:
         body['prior_total'] = prior_total
+    if prior_timestamp is not None:
+        body['prior_timestamp'] = prior_timestamp
     return call('POST', '/notes', body)
 
 
-def bound(issuer, recipient, prior_value, total, ts, prior_signer=None, prior_ts=None, send_total=True):
-    """A bound note (ts ending in 997): `prior_signer` (default the issuer) acknowledges `prior_value` at `prior_ts`."""
-    prior = (prior_signer or issuer).sign(issuer, recipient, prior_value, ts if prior_ts is None else prior_ts)
-    return note(issuer, recipient, total, ts, prior=prior, prior_total=prior_value if send_total else None)
+def bound(issuer, recipient, prior_value, total, ts, prior_signer=None, ack_ts=None, send_total=True, prior_ts=None,
+          send_stamp=False):
+    """A bound note (ts ending in 997): `prior_signer` (default the issuer) acknowledges the edge in the state
+    (`prior_value`, `prior_ts`) for the operation at `ack_ts` (default ts). `prior_ts` defaults to the edge's stored
+    timestamp as read now (0 for an absent edge): an honest issuer acknowledges what it reads."""
+    p = stamp(issuer, recipient) if prior_ts is None else prior_ts
+    prior = (prior_signer or issuer).ack(issuer, recipient, prior_value, p, ts if ack_ts is None else ack_ts)
+    return note(issuer, recipient, total, ts, prior=prior, prior_total=prior_value if send_total else None,
+                prior_timestamp=p if send_stamp else None)
 
 
 def get_note(issuer, recipient):
@@ -145,24 +168,34 @@ def edge(issuer, recipient):
     return n.get('amount_collected') if isinstance(n, dict) else None
 
 
+def stamp(issuer, recipient):
+    """The edge's stored timestamp, 0 when it has no note (the prior timestamp an absent edge is acknowledged at)."""
+    n = get_note(issuer, recipient)
+    return n.get('timestamp', 0) if isinstance(n, dict) else 0
+
+
 def edges(*pairs):
     return tuple(edge(i, r) for i, r in pairs)
 
 
-def transfer_body(a_, b_, c_, x, y, amount, ts, totals=True):
-    """B pays C `amount` of A's debt: the seven signatures of transfer version 3 over X = A->B, Y = A->C."""
+def transfer_body(a_, b_, c_, x, y, amount, ts, totals=True, px=None, py=None):
+    """B pays C `amount` of A's debt: the seven signatures of transfer version 4 over the states (X, p) of A->B and
+    (Y, q) of A->C. p and q default to the edges' stored timestamps as read now (0 for an absent edge): honest
+    creditors acknowledge what they read. With `totals`, the diagnostic prior totals and timestamps are sent too."""
     f, t = max(x - amount, 0), y + amount
+    p = stamp(a_, b_) if px is None else px
+    q = stamp(a_, c_) if py is None else py
     body = {'issuer_pubkey': a_.hex, 'from_recipient_pubkey': b_.hex, 'to_recipient_pubkey': c_.hex,
             'denomination': DENOM, 'amount': amount, 'timestamp': ts,
             'issuer_from_signature': a_.sign(a_, b_, f, ts),
             'issuer_to_signature': a_.sign(a_, c_, t, ts),
-            'from_recipient_prior_signature': b_.sign(a_, b_, x, ts),
+            'from_recipient_prior_signature': b_.ack(a_, b_, x, p, ts),
             'from_recipient_signature': b_.sign(a_, b_, f, ts),
             'from_recipient_to_signature': b_.sign(a_, c_, t, ts),
-            'to_recipient_prior_signature': c_.sign(a_, c_, y, ts),
+            'to_recipient_prior_signature': c_.ack(a_, c_, y, q, ts),
             'to_recipient_signature': c_.sign(a_, c_, t, ts)}
     if totals:
-        body.update(from_prior_total=x, to_prior_total=y)
+        body.update(from_prior_total=x, to_prior_total=y, from_prior_timestamp=p, to_prior_timestamp=q)
     return body
 
 
@@ -194,11 +227,12 @@ def refused(name, resp, status, want_code, now_state, before_state, word=None):
 
 def expected_capabilities(commit):
     return {'success': True, 'data': {
-        'tracker': 'basis', 'build': 'valun-circulating-credit/3', 'commit': commit, 'pure_credit': True,
-        'reserved_ms': [995, 996, 997, 998, 999], 'bound_notes': {'ms': 997, 'version': 2, 'max_age_ms': MAX_AGE_MS},
+        'tracker': 'basis', 'build': 'valun-circulating-credit/4', 'commit': commit, 'pure_credit': True,
+        'reserved_ms': [995, 996, 997, 998, 999],
+        'bound_notes': {'ms': 997, 'version': 3, 'max_age_ms': MAX_AGE_MS, 'prior_ack': PRIOR_ACK},
         'bound_only_edges': True,
         'novation': {'max_age_ms': MAX_AGE_MS,
-                     'transfer': {'ms': 999, 'version': 3, 'signatures': TRANSFER_SLOTS},
+                     'transfer': {'ms': 999, 'version': 4, 'signatures': TRANSFER_SLOTS, 'prior_ack': PRIOR_ACK},
                      'setoff': {'ms': 998, 'version': 3, 'max_edges': 64, 'per_edge_timestamps': True,
                                 'signatures_per_edge': ['issuer', 'recipient']}},
         'onchain_edges': 0, 'novations_disabled_reason': None}}
@@ -209,8 +243,9 @@ def capabilities_and_state():
     data = r.get('data') if isinstance(r, dict) else None
     commit = data.get('commit') if isinstance(data, dict) else None
     want = os.environ.get('EXPECT_COMMIT') or commit
-    check('GET /capabilities reports the exact v3.1 contract (bound notes version 2 with max_age_ms 3600000, '
-          'pure_credit, no on-chain edges, novations enabled)', s == 200 and r == expected_capabilities(want), (s, r))
+    check('GET /capabilities reports the exact v3.2 contract (build valun-circulating-credit/4, bound notes version 3 '
+          'and transfer version 4 with prior_ack basis/prior-ack/1, max_age_ms 3600000, pure_credit, no on-chain edges, '
+          'novations enabled)', s == 200 and r == expected_capabilities(want), (s, r))
     print(f'INFO capabilities commit: {commit}')
     if os.environ.get('EXPECT_COMMIT'):
         check('...built from the expected commit', commit == os.environ['EXPECT_COMMIT'], commit)
@@ -246,12 +281,19 @@ def residues(clk):
 def bound_notes(clk, a, b):
     c, e, f = Key('C1'), Key('E1'), Key('F1')
     p = edge(a, b)  # 120
+    pt = stamp(a, b)
     ts = clk.at(ORD)
     refused('prior_signature on an ordinary (non-997) note is refused (invalid_request)',
-            note(a, b, p + 10, ts, prior=a.sign(a, b, p, ts)), 400, 'invalid_request', lambda: edge(a, b), p)
+            note(a, b, p + 10, ts, prior=a.ack(a, b, p, pt, ts)), 400, 'invalid_request', lambda: edge(a, b), p)
     refused('prior_total without prior_signature on a 997 ms note is refused (reserved_timestamp, not invalid_request)',
             note(a, b, p + 10, clk.at(997), prior_total=p), 400, 'reserved_timestamp', lambda: edge(a, b), p,
             word='a bound note needs prior_signature')
+    refused('prior_timestamp without prior_signature on a 997 ms note is refused (reserved_timestamp)',
+            note(a, b, p + 10, clk.at(997), prior_timestamp=pt), 400, 'reserved_timestamp', lambda: edge(a, b), p,
+            word='a bound note needs prior_signature')
+    refused('prior_timestamp without prior_signature on an ordinary note is refused (invalid_request)',
+            note(a, b, p + 10, clk.at(ORD), prior_timestamp=pt), 400, 'invalid_request', lambda: edge(a, b), p,
+            word='prior_timestamp is only valid together with prior_signature')
     refused('a bound note whose prior_total is not the stored total is refused (409 stale_prior)',
             bound(a, b, p - 1, p + 10, clk.at(997)), 409, 'stale_prior', lambda: edge(a, b), p)
     refused('a bound note whose prior acknowledgment covers another total is refused (invalid_prior_signature)',
@@ -260,29 +302,44 @@ def bound_notes(clk, a, b):
     refused('a prior acknowledgment signed by the recipient instead of the issuer is refused (invalid_prior_signature)',
             bound(a, b, p, p + 10, clk.at(997), prior_signer=b), 400, 'invalid_prior_signature', lambda: edge(a, b), p)
     ts = clk.at(997)
-    refused('a prior acknowledgment signed at another timestamp is refused (invalid_prior_signature)',
-            bound(a, b, p, p + 10, ts, prior_ts=ts - 1000), 400, 'invalid_prior_signature', lambda: edge(a, b), p)
+    refused('a prior acknowledgment signed for another timestamp is refused (invalid_prior_signature)',
+            bound(a, b, p, p + 10, ts, ack_ts=ts - 1000), 400, 'invalid_prior_signature', lambda: edge(a, b), p,
+            word='basis/prior-ack/1 of the edge\'s current total and timestamp')
+    refused('a prior acknowledgment of the stored total at another prior timestamp is refused (invalid_prior_signature)',
+            bound(a, b, p, p + 10, clk.at(997), prior_ts=pt - 1), 400, 'invalid_prior_signature', lambda: edge(a, b), p)
+    refused('...and with that prior_timestamp sent (409 stale_prior)',
+            bound(a, b, p, p + 10, clk.at(997), prior_ts=pt - 1, send_stamp=True), 409, 'stale_prior',
+            lambda: edge(a, b), p, word='prior_total or prior_timestamp')
+    ts = clk.at(997)
+    refused('a bound notes version 2 acknowledgment (the note message at the stored total) is refused '
+            '(invalid_prior_signature)', note(a, b, p + 10, ts, prior=a.sign(a, b, p, ts), prior_total=p), 400,
+            'invalid_prior_signature', lambda: edge(a, b), p)
     refused('a bound note that does not raise the total is refused (not_an_increase)',
             bound(a, b, p, p, clk.at(997)), 400, 'not_an_increase', lambda: edge(a, b), p)
     ts = clk.at(997)
-    ack = a.sign(a, b, p, ts)
-    refused('the prior acknowledgment itself, submitted as a note, is refused (reserved_timestamp)',
-            note(a, b, p, ts, signature=ack), 400, 'reserved_timestamp', lambda: edge(a, b), p)
-    refused('...and with itself as the prior (not_an_increase)', note(a, b, p, ts, signature=ack, prior=ack),
-            400, 'not_an_increase', lambda: edge(a, b), p)
+    ack = a.ack(a, b, p, pt, ts)
+    refused('the prior acknowledgment itself, submitted as a note signature, is refused (invalid_signature: a '
+            'basis/prior-ack/1 message is no note message)', note(a, b, p, ts, signature=ack), 400, 'invalid_signature',
+            lambda: edge(a, b), p)
+    refused('...and with itself as the prior (invalid_signature)', note(a, b, p, ts, signature=ack, prior=ack),
+            400, 'invalid_signature', lambda: edge(a, b), p)
     ts = clk.at(997)
-    s, r = bound(a, b, p, p + 30, ts)
+    s, r = bound(a, b, p, p + 30, ts, send_stamp=True)
     n = get_note(a, b) or {}
-    check(f'a bound note {p} -> {p + 30} with the issuer\'s prior acknowledgment is accepted',
+    check(f'a bound note {p} -> {p + 30} with the issuer\'s prior acknowledgment of ({p}, {pt}) is accepted '
+          '(prior_total and prior_timestamp sent)',
           s == 201 and n.get('amount_collected') == p + 30 and n.get('timestamp') == ts, (s, r, n))
     check('...and the tracker stores the note signature (over the new total), not the acknowledgment',
           verifies(n.get('signature', ''), a, a, b, p + 30, ts), n)
-    s, r = bound(a, c, 0, 25, clk.at(997))
-    check('a first bound note on an absent edge acknowledges 0 (A1->C1 25)', s == 201 and edge(a, c) == 25, (s, r))
+    refused('a first bound note on an absent edge acknowledging another prior timestamp than 0 is refused '
+            '(invalid_prior_signature)', bound(a, c, 0, 25, clk.at(997), prior_ts=1), 400, 'invalid_prior_signature',
+            lambda: edge(a, c), None)
+    s, r = bound(a, c, 0, 25, clk.at(997), send_stamp=True)
+    check('a first bound note on an absent edge acknowledges (0, 0) (A1->C1 25)', s == 201 and edge(a, c) == 25, (s, r))
     s, r = note(a, b, p + 40, clk.at(ORD))
     check('a bound note does not make its edge bound-only: an ordinary note follows', s == 201
           and edge(a, b) == p + 40, (s, r))
-    # Bound notes version 2 (tracker v3.1): a bound note older than one hour is refused, like a novation.
+    # Since bound notes version 2 (tracker v3.1): a bound note older than one hour is refused, like a novation.
     refused('a first bound note older than one hour is refused (novation_expired)',
             bound(a, e, 0, 5, clk.expired(997)), 400, 'novation_expired', lambda: edge(a, e), None)
     s, r = note(a, f, 10, clk.expired(ORD) - 60000)  # ordinary notes have no maximum age
@@ -306,21 +363,32 @@ def transfers(clk):
     for ms in (998, 997, ORD):
         refused(f'a transfer at a timestamp ending in {ms} ms is refused (invalid_transfer)',
                 transfer(transfer_body(a, b, c, 100, 20, 30, clk.at(ms))), 400, 'invalid_transfer', ab_ac, (100, 20))
+    pb, pc = stamp(a, b), stamp(a, c)
     five = {k: v for k, v in honest.items() if k not in ('from_recipient_prior_signature',
                                                           'to_recipient_prior_signature',
-                                                          'from_prior_total', 'to_prior_total')}
+                                                          'from_prior_total', 'to_prior_total',
+                                                          'from_prior_timestamp', 'to_prior_timestamp')}
     s, r = transfer(five)
     check('a five-signature (version 2) transfer is refused before any check (422)', s == 422, (s, r))
     s, r = transfer(dict(honest, memo='unknown field'))
     check('a transfer with an unknown field is refused (422)', s == 422 and ab_ac() == (100, 20), (s, r))
     refused('B\'s prior acknowledgment signed by another key is refused (invalid_signature)',
-            transfer(dict(honest, from_recipient_prior_signature=z.sign(a, b, 100, t))), 400, 'invalid_signature',
+            transfer(dict(honest, from_recipient_prior_signature=z.ack(a, b, 100, pb, t))), 400, 'invalid_signature',
             ab_ac, (100, 20))
     refused('B\'s prior acknowledgment over another total is refused (invalid_signature)',
-            transfer(dict(honest, from_recipient_prior_signature=b.sign(a, b, 99, t), from_prior_total=None)),
+            transfer(dict(honest, from_recipient_prior_signature=b.ack(a, b, 99, pb, t), from_prior_total=None)),
             400, 'invalid_signature', ab_ac, (100, 20))
+    refused('B\'s prior acknowledgment of the stored total at another prior timestamp is refused (invalid_signature)',
+            transfer(dict(honest, from_recipient_prior_signature=b.ack(a, b, 100, pb - 1, t),
+                          from_prior_timestamp=None)), 400, 'invalid_signature', ab_ac, (100, 20))
+    refused('B\'s version-3 acknowledgment (the note message M(A,B,X,T)) is refused (invalid_signature)',
+            transfer(dict(honest, from_recipient_prior_signature=b.sign(a, b, 100, t))), 400, 'invalid_signature',
+            ab_ac, (100, 20))
+    refused('C\'s version-3 acknowledgment (the note message M(A,C,Y,T)) is refused (invalid_signature)',
+            transfer(dict(honest, to_recipient_prior_signature=c.sign(a, c, 20, t))), 400, 'invalid_signature',
+            ab_ac, (100, 20))
     refused('C\'s prior acknowledgment signed by the issuer is refused (invalid_signature)',
-            transfer(dict(honest, to_recipient_prior_signature=a.sign(a, c, 20, t))), 400, 'invalid_signature',
+            transfer(dict(honest, to_recipient_prior_signature=a.ack(a, c, 20, pc, t))), 400, 'invalid_signature',
             ab_ac, (100, 20))
     refused('a transfer without C\'s acceptance (signed by B) is refused (invalid_signature)',
             transfer(dict(honest, to_recipient_signature=b.sign(a, c, 50, t))), 400, 'invalid_signature',
@@ -329,6 +397,11 @@ def transfers(clk):
             409, 'stale_prior', ab_ac, (100, 20))
     refused('a stale to_prior_total is refused (409 stale_prior)', transfer(dict(honest, to_prior_total=21)),
             409, 'stale_prior', ab_ac, (100, 20))
+    refused('a stale from_prior_timestamp is refused (409 stale_prior)',
+            transfer(dict(honest, from_prior_timestamp=pb - 1)), 409, 'stale_prior', ab_ac, (100, 20),
+            word='from_prior_timestamp')
+    refused('a stale to_prior_timestamp (0, the absent state, for an existing edge) is refused (409 stale_prior)',
+            transfer(dict(honest, to_prior_timestamp=0)), 409, 'stale_prior', ab_ac, (100, 20))
     puppet = transfer_body(a, b, z, 100, 0, 30, t)
     forged = dict(puppet, from_recipient_signature=honest['from_recipient_signature'],
                   from_recipient_to_signature=honest['from_recipient_to_signature'],
@@ -351,19 +424,28 @@ def transfers(clk):
             transfer(transfer_body(a, b, a, 100, 20, 30, t)), 400, 'invalid_transfer', ab_ac, (100, 20))
     # Every one of the seven signature slots tampered on its own, the other six honest: one bit flipped, and a
     # signature by the slot's own signer over another total.
-    slot_message = {'issuer_from': (a, a, b, 70), 'issuer_to': (a, a, c, 50), 'from_recipient_prior': (b, a, b, 100),
-                    'from_recipient': (b, a, b, 70), 'from_recipient_to': (b, a, c, 50),
-                    'to_recipient_prior': (c, a, c, 20), 'to_recipient': (c, a, c, 50)}
+    # The two prior slots are over PA(A,R,total,stored timestamp,T), the five others over M(A,R,total,T).
+    slot_message = {'issuer_from': (a, a, b, 70, None), 'issuer_to': (a, a, c, 50, None),
+                    'from_recipient_prior': (b, a, b, 100, pb), 'from_recipient': (b, a, b, 70, None),
+                    'from_recipient_to': (b, a, c, 50, None), 'to_recipient_prior': (c, a, c, 20, pc),
+                    'to_recipient': (c, a, c, 50, None)}
     for slot in TRANSFER_SLOTS:
         field = slot + '_signature'
-        signer, issuer_, recipient_, total_ = slot_message[slot]
-        check(f'(the honest {slot} signature is {signer.name}\'s over {issuer_.name}->{recipient_.name} {total_})',
-              verifies(honest[field], signer, issuer_, recipient_, total_, t))
+        signer, issuer_, recipient_, total_, prior_ts = slot_message[slot]
+        if prior_ts is None:
+            check(f'(the honest {slot} signature is {signer.name}\'s over M({issuer_.name}->{recipient_.name}, {total_}))',
+                  verifies(honest[field], signer, issuer_, recipient_, total_, t))
+        else:
+            check(f'(the honest {slot} signature is {signer.name}\'s over PA({issuer_.name}->{recipient_.name}, '
+                  f'{total_}, {prior_ts}))', verifies_ack(honest[field], signer, issuer_, recipient_, total_, prior_ts, t))
         raw = bytes.fromhex(honest[field])
         flipped = (raw[:-1] + bytes([raw[-1] ^ 1])).hex()
         refused(f'the {slot} signature with one bit flipped is refused (invalid_signature)',
                 transfer(dict(honest, **{field: flipped})), 400, 'invalid_signature', ab_ac, (100, 20))
-        other = signer.sign(issuer_, recipient_, total_ + 1, t)
+        if prior_ts is None:
+            other = signer.sign(issuer_, recipient_, total_ + 1, t)
+        else:
+            other = signer.ack(issuer_, recipient_, total_ + 1, prior_ts, t)
         refused(f'the {slot} signature by {signer.name} over another total ({total_ + 1}) is refused '
                 f'(invalid_signature)', transfer(dict(honest, **{field: other})), 400, 'invalid_signature', ab_ac,
                 (100, 20))
@@ -388,8 +470,9 @@ def transfers(clk):
           == (honest['issuer_from_signature'], honest['issuer_to_signature']), (nb, nc))
     refused('replaying the transfer is refused (409 stale_prior)', transfer(honest), 409, 'stale_prior', ab_ac,
             (70, 50))
-    refused('...also without the diagnostic totals (past_timestamp)',
-            transfer(dict(honest, from_prior_total=None, to_prior_total=None)), 400, 'past_timestamp', ab_ac, (70, 50))
+    refused('...also without the diagnostic totals and timestamps (past_timestamp)',
+            transfer(dict(honest, from_prior_total=None, to_prior_total=None, from_prior_timestamp=None,
+                          to_prior_timestamp=None)), 400, 'past_timestamp', ab_ac, (70, 50))
     refused('A->B is bound-only now: an ordinary note is refused (bound_note_required)',
             note(a, b, 80, clk.at(ORD)), 400, 'bound_note_required', ab_ac, (70, 50))
     refused('A->C is bound-only now: an ordinary note is refused (bound_note_required)',
@@ -397,8 +480,11 @@ def transfers(clk):
     s, r = bound(a, b, 70, 80, clk.at(997))
     check('a bound note on the bound-only edge A->B is accepted (70 -> 80)', s == 201 and ab_ac() == (80, 50), (s, r))
     t2 = clk.at(999)
+    refused('a transfer to an absent edge whose new creditor acknowledges another prior timestamp than 0 is refused '
+            '(invalid_signature)', transfer(transfer_body(a, c, d, 50, 0, 20, t2, totals=False, py=1)), 400,
+            'invalid_signature', lambda: edges((a, c), (a, d)), (50, None))
     s, r = transfer(transfer_body(a, c, d, 50, 0, 20, t2))
-    check('a transfer to an absent edge (C pays D 20; D acknowledges 0) creates it',
+    check('a transfer to an absent edge (C pays D 20; D acknowledges (0, 0)) creates it',
           s == 200 and isinstance(r, dict) and (r.get('data') or {}).get('to_prior_total') == 0
           and edges((a, c), (a, d)) == (30, 20), (s, r, edges((a, c), (a, d))))
     return (a, b, c, t)
@@ -437,7 +523,7 @@ def colluding_payer(clk):
     note(a, b, 100, clk.at(ORD))
     note(a, c, 20, clk.at(ORD))
     t_hidden, t = clk.at(ORD), clk.at(999)
-    c_prior, c_accept = c.sign(a, c, 20, t), c.sign(a, c, 50, t)
+    c_prior, c_accept = c.ack(a, c, 20, stamp(a, c), t), c.sign(a, c, 50, t)
     s, _ = note(a, c, 40, t_hidden)
     check('colluding payer setup: a hidden note raises A3->C3 to 40', s == 201 and edge(a, c) == 40, s)
     body = dict(transfer_body(a, b, c, 100, 40, 10, t, totals=False), to_recipient_prior_signature=c_prior,
@@ -461,6 +547,46 @@ def two_attempts(clk):
         check(f'two attempts of one payment: {first} applies, then {second} is refused ({want})',
               s1 == 200 and s2 == 400 and code(r2) == want and edges((a, b), (a, c)) == (70, 30),
               (s1, r1, s2, r2, edges((a, b), (a, c))))
+
+
+def retries_on_one_prior(clk):
+    """Audit VS-1 (spec 18.6) and readiness R-17, over HTTP: a retry built on the same prior state as an attempt that
+    applied must stay dead after the edges return to the acknowledged totals (version 3 / bound notes version 2 applied
+    it: they acknowledged the totals alone)."""
+    a, b, c, d = Key('A5'), Key('B5'), Key('C5'), Key('D5')
+    note(a, b, 100, clk.at(ORD))
+    note(a, c, 10, clk.at(ORD))
+    t1 = clk.at(999)
+    attempt1 = transfer_body(a, b, c, 100, 10, 30, t1, totals=False)
+    tb, tc = clk.at(997), clk.at(999)
+    t2 = clk.at(999)
+    attempt2 = transfer_body(a, b, c, 100, 10, 30, t2, totals=False)  # the retry, signed on the same states
+    s, r = transfer(attempt1)
+    check('VS-1: attempt 1 (B pays C 30) applies', s == 200 and edges((a, b), (a, c)) == (70, 40), (s, r))
+    s1, r1 = bound(a, b, 70, 100, tb)
+    s2, r2 = transfer(transfer_body(a, c, d, 40, 0, 30, tc))
+    check('VS-1: between T1 and T2, A raises A->B back to 100 (a bound note) and C pays D 30 (A->C back to 10)',
+          s1 == 201 and s2 == 200 and edges((a, b), (a, c)) == (100, 10), (s1, r1, s2, r2))
+    refused('VS-1: the retry built on the same prior state is refused although both totals are back (invalid_signature)',
+            transfer(attempt2), 400, 'invalid_signature', lambda: edges((a, b), (a, c), (a, d)), (100, 10, 30))
+    s, r = transfer(transfer_body(a, b, c, 100, 10, 30, t2))
+    check('VS-1 control: a new attempt acknowledging the current states applies at the same T2',
+          s == 200 and edges((a, b), (a, c)) == (70, 40), (s, r))
+    # R-17: two bound notes on the same prior; the first applies, a transfer lowers the edge back, the second is dead.
+    i, j, k = Key('I6'), Key('J6'), Key('K6')
+    note(i, j, 100, clk.at(ORD))
+    p = stamp(i, j)
+    ts1, tx, ts2 = clk.at(997), clk.at(999), clk.at(997)
+    retry = i.ack(i, j, 100, p, ts2)  # signed on the same state as the first
+    s, r = bound(i, j, 100, 130, ts1)
+    check('R-17: the first bound note (I->J 100 -> 130) applies', s == 201 and edge(i, j) == 130, (s, r))
+    s, r = transfer(transfer_body(i, j, k, 130, 0, 30, tx))
+    check('R-17: a transfer lowers I->J back to 100 (J pays K 30)', s == 200 and edge(i, j) == 100, (s, r))
+    refused('R-17: the second bound note on the same prior is refused although the total is back '
+            '(invalid_prior_signature)', note(i, j, 130, ts2, prior=retry), 400, 'invalid_prior_signature',
+            lambda: edge(i, j), 100)
+    s, r = bound(i, j, 100, 130, ts2)
+    check('R-17 control: a bound note acknowledging the current state applies', s == 201 and edge(i, j) == 130, (s, r))
 
 
 def setoffs(clk):
@@ -557,6 +683,8 @@ def run_checks(port, nft_hex, token):
     global PORT, NFT, DENOM
     PORT, NFT, DENOM = int(port), bytes.fromhex(nft_hex), 'token:' + token
     clk = Clock(int(time.time() * 1000))
+    check('the driver\'s prior-acknowledgment message reproduces the shared fixed vector (105 bytes, design section 7)',
+          pa.vector_ok())
     digest0 = capabilities_and_state()
     a, b = residues(clk)
     bound_notes(clk, a, b)
@@ -564,6 +692,7 @@ def run_checks(port, nft_hex, token):
     amplification(clk)
     colluding_payer(clk)
     two_attempts(clk)
+    retries_on_one_prior(clk)
     so = setoffs(clk)
     events(tr, so)
     s, r = call('GET', '/capabilities')
@@ -618,7 +747,7 @@ def summary():
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
-    ap.add_argument('--bin', help='start this v3 basis_server in a scratch run folder (else: PORT, NFT, TOKEN)')
+    ap.add_argument('--bin', help='start this v3.2 basis_server in a scratch run folder (else: PORT, NFT, TOKEN)')
     ap.add_argument('--port', type=int, default=3161)
     ap.add_argument('--workdir', default='/home/valun')
     ap.add_argument('--keep', action='store_true', help='keep the scratch run folder')
@@ -627,7 +756,7 @@ def main():
     a = ap.parse_args()
     if not a.bin:
         if not all(os.environ.get(k) for k in ('PORT', 'NFT', 'TOKEN')):
-            ap.error('give --bin, or PORT, NFT and TOKEN of a running pure-credit v3 tracker')
+            ap.error('give --bin, or PORT, NFT and TOKEN of a running pure-credit v3.2 tracker')
         run_checks(int(os.environ['PORT']), os.environ['NFT'], os.environ['TOKEN'])
         skip('the pure_credit startup refusals', 'they start the binary themselves: give --bin')
         return summary()

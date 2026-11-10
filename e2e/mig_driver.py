@@ -1,5 +1,7 @@
 """Tracker data migration check, both ways: 3df7ed93 (the binary valun-app ships today, config layout [ergo.node])
-and tracker v3 (layout [ergo.scanner] with `pure_credit = true` under [server]) on copies of one data folder.
+and tracker v3.2 (layout [ergo.scanner] with `pure_credit = true` under [server]; GET /capabilities build
+valun-circulating-credit/4, whose bound notes and transfers carry prior acknowledgments over basis/prior-ack/1) on
+copies of one data folder. ("v3" below is the new binary; the storage format is the same since tracker v3.)
 
   python3 mig_driver.py run --old <3df7ed93 basis_server> --new <v3 basis_server> [--port 3161]
                             [--workdir /home/valun] [--keep]
@@ -48,6 +50,7 @@ sys.dont_write_bytecode = True  # no __pycache__ in the worktree from the local 
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.environ.get('SIGNER_DIR') or HERE)
 import basis as vb  # Valun's Basis signer (checked against Basis's own test vectors)
+import prior_ack as pa  # the tracker v3.2 prior-acknowledgment message (checked against the shared fixed vector)
 import tracker as tk
 
 FAILS = []
@@ -112,6 +115,12 @@ def sign(signer, issuer, recipient, tag, total, ts):
     return vb.sign(msg, bytes.fromhex(CTX['keys'][signer]['sk']), pk(signer)).hex()
 
 
+def ack(signer, issuer, recipient, tag, prior_total, prior_ts, ts):
+    """`signer`'s prior acknowledgment PA(issuer, recipient, prior_total, prior_ts, ts) (tracker v3.2)."""
+    msg = pa.prior_ack_message(pk(issuer), pk(recipient), prior_total, prior_ts, ts, CTX['nft'], denom(tag))
+    return vb.sign(msg, bytes.fromhex(CTX['keys'][signer]['sk']), pk(signer)).hex()
+
+
 class Clock:
     def __init__(self, start_s):
         self.now_s = int(time.time())
@@ -138,6 +147,14 @@ def total(i, r, tag):
                           f"?denomination={denom(tag)}")
     d = body.get('data') if s == 200 and isinstance(body, dict) else None
     return d.get('amount_collected') if isinstance(d, dict) else None
+
+
+def stamp(i, r, tag):
+    """The edge's stored timestamp (0 when it has no note): the prior timestamp a v3.2 acknowledgment covers."""
+    s, body = call('GET', f"/notes/issuer/{CTX['keys'][i]['pk']}/recipient/{CTX['keys'][r]['pk']}"
+                          f"?denomination={denom(tag)}")
+    d = body.get('data') if s == 200 and isinstance(body, dict) else None
+    return d.get('timestamp', 0) if isinstance(d, dict) else 0
 
 
 def refused(name, resp, status, want_code, now_state, before):
@@ -270,8 +287,13 @@ def seed():
 def capabilities_ok(label):
     s, r = call('GET', '/capabilities')
     d = r.get('data') if isinstance(r, dict) else {}
-    check(f'{label}: GET /capabilities: build valun-circulating-credit/3, pure_credit, no on-chain edges, '
-          f'novations enabled', s == 200 and d.get('build') == 'valun-circulating-credit/3'
+    tr = ((d.get('novation') or {}).get('transfer') or {}) if isinstance(d, dict) else {}
+    bn = (d.get('bound_notes') or {}) if isinstance(d, dict) else {}
+    check(f'{label}: GET /capabilities: build valun-circulating-credit/4 (transfer version 4, bound notes version 3, '
+          f'prior_ack basis/prior-ack/1), pure_credit, no on-chain edges, novations enabled',
+          s == 200 and d.get('build') == 'valun-circulating-credit/4'
+          and (tr.get('version'), tr.get('prior_ack')) == (4, 'basis/prior-ack/1')
+          and (bn.get('version'), bn.get('prior_ack')) == (3, 'basis/prior-ack/1')
           and d.get('pure_credit') is True and d.get('onchain_edges') == 0
           and d.get('novations_disabled_reason') is None, (s, r))
     return d.get('commit')
@@ -295,21 +317,23 @@ def write_on_top():
     check('the migrated edge last written at 997 ms accepts a later ordinary note (erg G->H 12 -> 15)',
           s == 201 and total('G', 'H', erg) == 15, (s, r))
     ts = clk.at(997)
-    s, r = note('A', 'C', tok, 45, ts, prior=sign('A', 'A', 'C', tok, 30, ts), prior_total=30)
-    check('a bound note on a migrated edge, with the issuer\'s prior acknowledgment (token A->C 30 -> 45)',
-          s == 201 and total('A', 'C', tok) == 45, (s, r))
+    p_ac = stamp('A', 'C', tok)  # the migrated edge's timestamp, written by the old binary
+    s, r = note('A', 'C', tok, 45, ts, prior=ack('A', 'A', 'C', tok, 30, p_ac, ts), prior_total=30)
+    check(f'a bound note on a migrated edge, with the issuer\'s prior acknowledgment of its migrated state (30, {p_ac}) '
+          f'(token A->C 30 -> 45)', s == 201 and total('A', 'C', tok) == 45, (s, r))
     t = clk.at(999)
     x, y, a = 130, 40, 10
+    px, py = stamp('A', 'B', erg), stamp('A', 'C', erg)  # A->B written by v3 above, A->C migrated
     body = {'issuer_pubkey': CTX['keys']['A']['pk'], 'from_recipient_pubkey': CTX['keys']['B']['pk'],
             'to_recipient_pubkey': CTX['keys']['C']['pk'], 'denomination': 'erg', 'amount': a, 'timestamp': t,
             'issuer_from_signature': sign('A', 'A', 'B', erg, x - a, t),
             'issuer_to_signature': sign('A', 'A', 'C', erg, y + a, t),
-            'from_recipient_prior_signature': sign('B', 'A', 'B', erg, x, t),
+            'from_recipient_prior_signature': ack('B', 'A', 'B', erg, x, px, t),
             'from_recipient_signature': sign('B', 'A', 'B', erg, x - a, t),
             'from_recipient_to_signature': sign('B', 'A', 'C', erg, y + a, t),
-            'to_recipient_prior_signature': sign('C', 'A', 'C', erg, y, t),
+            'to_recipient_prior_signature': ack('C', 'A', 'C', erg, y, py, t),
             'to_recipient_signature': sign('C', 'A', 'C', erg, y + a, t),
-            'from_prior_total': x, 'to_prior_total': y}
+            'from_prior_total': x, 'to_prior_total': y, 'from_prior_timestamp': px, 'to_prior_timestamp': py}
     s, r = call('POST', '/notes/transfer', body)
     d = r.get('data') if isinstance(r, dict) else None
     check('a seven-signature transfer on migrated edges: B pays C 10 of A\'s debt (erg A->B 130 -> 120, '
