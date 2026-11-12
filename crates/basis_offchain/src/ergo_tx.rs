@@ -136,12 +136,12 @@ pub fn pubkey_to_address(pubkey_hex: &str) -> Result<String, String> {
 
 /// Convert a P2S or P2PK address string to its hex-encoded ergoTree.
 pub fn address_to_ergo_tree(address_str: &str) -> Result<String, String> {
-    use ergo_lib::ergotree_ir::chain::address::{AddressEncoder, NetworkPrefix};
+    use ergo_lib::ergotree_ir::chain::address::AddressEncoder;
     use ergo_lib::ergotree_ir::serialization::SigmaSerializable;
 
-    let encoder = AddressEncoder::new(NetworkPrefix::Mainnet);
-    let address = encoder
-        .parse_address_from_str(address_str)
+    // TR-18: either network's encoding (an ErgoTree does not depend on the network prefix; the encoding's checksum is
+    // still checked). A mainnet-only parse refused the testnet-encoded reserve contract of a testnet tracker.
+    let address = AddressEncoder::unchecked_parse_address_from_str(address_str)
         .map_err(|e| format!("invalid address '{address_str}': {e}"))?;
     let tree = address
         .script()
@@ -338,6 +338,32 @@ mod tests {
             ext_json_keys(&tx),
             &["0", "5", "1", "6", "9", "2", "7", "3", "8", "4"]
         );
+    }
+
+    #[test]
+    fn an_address_of_either_network_gives_the_same_tree() {
+        use ergo_lib::ergotree_ir::chain::address::{Address, AddressEncoder, NetworkPrefix};
+        use ergo_lib::ergotree_ir::ergo_tree::ErgoTree;
+        use ergo_lib::ergotree_ir::serialization::SigmaSerializable;
+        // A P2S script (the miner-fee contract) and a P2PK key, each encoded for both networks.
+        let fee_tree = ErgoTree::sigma_parse_bytes(&hex::decode(
+            "1005040004000e36100204a00b08cd0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798ea02d192a39a8cc7a701730073011001020402d19683030193a38cc7b2a57300000193c2b2a57301007473027303830108cdeeac93b1a57304",
+        ).unwrap())
+        .unwrap();
+        for tree in [fee_tree, ErgoTree::sigma_parse_bytes(&hex::decode(P2PK_TREE).unwrap()).unwrap()] {
+            let address = Address::recreate_from_ergo_tree(&tree).unwrap();
+            let want = hex::encode(tree.sigma_serialize_bytes().unwrap());
+            for prefix in [NetworkPrefix::Mainnet, NetworkPrefix::Testnet] {
+                let encoded = AddressEncoder::new(prefix).address_to_str(&address);
+                assert_eq!(address_to_ergo_tree(&encoded).unwrap(), want, "{encoded}");
+            }
+        }
+        // A damaged encoding is still refused (its checksum).
+        let mut bad = AddressEncoder::new(NetworkPrefix::Testnet).address_to_str(&Address::recreate_from_ergo_tree(
+            &ErgoTree::sigma_parse_bytes(&hex::decode(P2PK_TREE).unwrap()).unwrap()).unwrap());
+        let last = bad.pop().unwrap();
+        bad.push(if last == '1' { '2' } else { '1' });
+        assert!(address_to_ergo_tree(&bad).is_err());
     }
 
     #[test]
