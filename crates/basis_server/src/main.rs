@@ -312,6 +312,12 @@ async fn main() {
         // confirmation records failed to load.
         let startup = basis_server::tracker_startup(&tracker, pure_credit);
         let refused = startup.is_err();
+        // TR-16: the AVL root digest is in shared state before the startup result is sent. main starts the tracker
+        // box updater once it has the result, and the updater's first cycle runs at once: it used to find no digest
+        // yet, skip, and wait a whole interval.
+        if !refused {
+            shared_state_for_tracker.set_avl_root_digest(tracker.get_state().avl_root_digest);
+        }
         let _ = startup_tx.send(startup);
         if refused {
             return;
@@ -782,6 +788,10 @@ async fn main() {
     // Use mainnet network prefix for address encoding
     let _network_prefix = ergo_lib::ergotree_ir::chain::address::NetworkPrefix::Mainnet;
 
+    // TR-17: the tracker box updater's shutdown sender lives as long as main. It used to be created inside the block
+    // below and dropped at its end, which closed the channel: the updater took that for a shutdown signal and stopped
+    // after at most one cycle, so an on-chain tracker never anchored its state.
+    let (updater_shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
     if !pure_credit {
         let tracker_update_interval = std::env::var("BASIS_TRACKER_UPDATE_INTERVAL_SECONDS")
             .ok()
@@ -805,7 +815,7 @@ async fn main() {
                 config.ergo.basis_token_reserve_contract_p2s.clone(),
             ],
         };
-        let (shutdown_tx, _) = tokio::sync::broadcast::channel::<()>(1);
+        let shutdown_tx = updater_shutdown_tx.clone();
 
         // Clone the channel for the tracker updater
         let _updater_shutdown_rx = shutdown_tx.subscribe();

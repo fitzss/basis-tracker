@@ -5,7 +5,11 @@
 //! node's /wallet/transaction/sign and /transactions endpoints.
 
 use std::sync::{Arc, RwLock};
-use tokio::time::{interval, Duration};
+use tokio::time::{interval, Duration, MissedTickBehavior};
+
+/// TR-16: while an update transaction is in flight, its confirmation is checked this often (seconds) instead of once
+/// an interval. Only the transaction's status is read; nothing is built or signed more often.
+pub const PENDING_POLL_SECONDS: u64 = 30;
 use tracing::{error, info, warn};
 
 /// Create a default tracker public key that looks realistic (compressed format with proper prefix)
@@ -343,9 +347,14 @@ impl TrackerBoxUpdater {
         cmd_tx: Option<tokio::sync::mpsc::Sender<crate::TrackerCommand>>,
     ) -> Result<(), TrackerBoxUpdaterError> {
         let mut ticker = interval(Duration::from_secs(config.update_interval_seconds));
+        // A cycle cut short by the pending poll must not be followed by a burst of missed ticks.
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
 
         let mut last_submitted_digest: Option<[u8; 33]> = None;
         let mut pending_tx: Option<(String, [u8; 33])> = None;
+        // TR-17: once the shutdown channel is closed (every sender dropped) no shutdown signal can come; the updater
+        // keeps running instead of taking the closure for one.
+        let mut shutdown_closed = false;
         // Consecutive cycles in which the pending update tx was not found on the
         // node (neither mempool nor blockchain). A dropped/rejected tx would
         // otherwise stay `pending` forever and block all future updates
@@ -359,8 +368,14 @@ impl TrackerBoxUpdater {
 
         loop {
             tokio::select! {
-                _ = ticker.tick() => {}
-                _ = shutdown_rx.recv() => {
+                _ = ticker.tick(), if pending_tx.is_none() => {}
+                _ = tokio::time::sleep(Duration::from_secs(PENDING_POLL_SECONDS.min(config.update_interval_seconds.max(1)))), if pending_tx.is_some() => {}
+                r = shutdown_rx.recv(), if !shutdown_closed => {
+                    if matches!(r, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                        warn!("Tracker box updater: its shutdown channel is closed; it keeps running (only a shutdown signal stops it)");
+                        shutdown_closed = true;
+                        continue;
+                    }
                     info!("Tracker box updater received shutdown signal, stopping");
                     return Ok(());
                 }
@@ -1484,6 +1499,36 @@ fn change_address_to_ergo_tree(address_str: &str) -> Result<String, TrackerBoxUp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TR-17: a closed shutdown channel (every sender dropped) is not a shutdown signal: the updater keeps running.
+    /// A sent signal still stops it. The node is unreachable, so every cycle only fails to find the tracker box.
+    #[tokio::test]
+    async fn the_updater_keeps_running_when_its_shutdown_channel_is_closed() {
+        let config = TrackerBoxUpdateConfig {
+            scanner_node_url: "http://127.0.0.1:9".to_string(),
+            wallet_node_url: "http://127.0.0.1:9".to_string(),
+            update_interval_seconds: 1,
+            ..Default::default()
+        };
+        let shared = SharedTrackerState::new();
+        shared.set_tracker_nft_id("ab".repeat(32));
+        shared.set_avl_root_digest([7u8; 33]);
+        let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+        drop(tx);
+        let run = tokio::time::timeout(
+            std::time::Duration::from_secs(4),
+            TrackerBoxUpdater::start(config.clone(), shared.clone(), rx, None),
+        )
+        .await;
+        assert!(run.is_err(), "the updater must still be running after 4 s, not stop on a closed channel");
+
+        let (tx, rx) = tokio::sync::broadcast::channel::<()>(1);
+        let handle = tokio::spawn(TrackerBoxUpdater::start(config, shared, rx, None));
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+        tx.send(()).unwrap();
+        let stopped = tokio::time::timeout(std::time::Duration::from_secs(5), handle).await;
+        assert!(matches!(stopped, Ok(Ok(Ok(())))), "a sent shutdown signal stops it: {:?}", stopped.is_ok());
+    }
 
     #[test]
     fn sign_request_is_logged_without_the_tracker_secret() {
