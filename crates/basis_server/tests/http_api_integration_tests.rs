@@ -261,6 +261,31 @@ mod http_api_tests {
                     TrackerCommand::ExchangeNotes { .. } => {}
                     TrackerCommand::TransferNotes { .. } => {}
                     TrackerCommand::SetOff { .. } => {}
+                    TrackerCommand::AuthorizeRedemption {
+                        issuer_pubkey,
+                        recipient_pubkey,
+                        denomination,
+                        total_debt,
+                        timestamp,
+                        response_tx,
+                    } => {
+                        let result = redemption_manager.tracker.authorize_redemption(
+                            &issuer_pubkey,
+                            &recipient_pubkey,
+                            &denomination,
+                            total_debt,
+                            timestamp,
+                        );
+                        let _ = response_tx.send(result);
+                    }
+                    TrackerCommand::ObserveAnchor {
+                        box_creation_height,
+                        node_height,
+                        response_tx,
+                    } => {
+                        redemption_manager.tracker.observe_anchor(box_creation_height, node_height, 0);
+                        let _ = response_tx.send(());
+                    }
                     TrackerCommand::OnchainEdgeCount { response_tx } => {
                         let _ = response_tx.send(redemption_manager.tracker.onchain_edge_count());
                     }
@@ -315,6 +340,7 @@ mod http_api_tests {
                 reserve_creation_max_erg_nano: 10_000_000_000,
                 reserve_creation_max_token_amount: 1_000_000_000,
                 pure_credit: false,
+                anchored_netting: false,
                 redemption_build_max_per_pair_per_hour: 60,
             },
             ergo: config::ErgoConfig {

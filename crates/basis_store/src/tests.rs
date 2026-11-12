@@ -5067,6 +5067,129 @@ mod pure_credit_startup_tests {
         assert!(m.storage.raw_confirmation_record(&cb).is_some(), "written back again once the records load");
     }
 
+    /// Valun anchored netting (TR-15): a store where a tracker box committed A->B 100, B->A 100 and A->C 50.
+    fn committed_store(dir: &std::path::Path) -> TrackerStateManager {
+        let mut m = TrackerStateManager::new(dir);
+        seed(&mut m);
+        let digest = m.get_state().avl_root_digest;
+        assert_eq!(m.reconcile_with_confirmed_digest(&digest, "box1", 100).unwrap(), 3);
+        m
+    }
+
+    #[test]
+    fn anchored_netting_off_keeps_refusing_novations_on_committed_edges() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = committed_store(dir.path());
+        m.observe_anchor(100, 110, now_ms());
+        assert!(matches!(transfer(&mut m, 100, 50, 20, base() + 2999),
+            Err(NoteError::OnchainScope(msg)) if msg.starts_with("the old creditor's edge has a committed or pending on-chain total")));
+        assert!(matches!(m.set_off(&DenomKey::Erg, &setoff_edges(100, 100, 30, base() + 3998)),
+            Err(NoteError::OnchainScope(msg)) if msg.starts_with("an edge has a committed or pending on-chain total")));
+        assert_eq!((total(&m, &A, &B), total(&m, &B, &A), total(&m, &A, &C)), (100, 100, 50));
+    }
+
+    #[test]
+    fn anchored_netting_lowers_committed_edges_only_while_the_tracker_box_is_fresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = committed_store(dir.path());
+        m.set_anchored_netting(true);
+        let cycle = |m: &mut TrackerStateManager| m.set_off(&DenomKey::Erg, &setoff_edges(100, 100, 30, base() + 3998));
+        // No observation of the tracker box since start, or only an old one: refused.
+        assert!(matches!(cycle(&mut m), Err(NoteError::OnchainScope(msg)) if msg == crate::ANCHOR_UNOBSERVED));
+        m.observe_anchor(100, 110, now_ms() - crate::ANCHOR_OBSERVATION_MAX_AGE_MS - 1000);
+        assert!(matches!(cycle(&mut m), Err(NoteError::OnchainScope(msg)) if msg == crate::ANCHOR_UNOBSERVED));
+        // A tracker box at the freshness limit: refused.
+        m.observe_anchor(100, 100 + crate::ANCHOR_FRESH_BLOCKS, now_ms());
+        assert!(matches!(cycle(&mut m), Err(NoteError::OnchainScope(msg)) if msg.contains("blocks old")));
+        assert!(matches!(transfer(&mut m, 100, 50, 20, base() + 2999), Err(NoteError::OnchainScope(msg)) if msg.contains("blocks old")));
+        assert_eq!((total(&m, &A, &B), total(&m, &B, &A), total(&m, &A, &C)), (100, 100, 50), "nothing written");
+        // Fresh: the set-off and then a transfer apply on the committed edges.
+        m.observe_anchor(100, 110, now_ms());
+        assert_eq!(cycle(&mut m).unwrap().total_cleared, 60);
+        assert_eq!((total(&m, &A, &B), total(&m, &B, &A)), (70, 70));
+        transfer(&mut m, 70, 50, 20, base() + 4999).unwrap();
+        assert_eq!((total(&m, &A, &B), total(&m, &A, &C)), (50, 70));
+        // The lowered edges keep their committed totals until the next tracker box commits the new ones.
+        let c = m.get_confirmation(&pk(&A), &pk(&B), &DenomKey::Erg).unwrap();
+        assert_eq!(c.confirmed_total_debt, Some(100));
+        assert_eq!(c.status, crate::NoteConfirmationStatus::LocalOnly);
+        assert_eq!(m.onchain_edge_count(), 3);
+        let digest = m.get_state().avl_root_digest;
+        assert_eq!(m.reconcile_with_confirmed_digest(&digest, "box2", 120).unwrap(), 3);
+        let c = m.get_confirmation(&pk(&A), &pk(&B), &DenomKey::Erg).unwrap();
+        assert_eq!((c.confirmed_total_debt, c.status), (Some(50), crate::NoteConfirmationStatus::Confirmed));
+    }
+
+    #[test]
+    fn a_redemption_authorization_is_a_floor_no_novation_lowers_an_edge_below() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = committed_store(dir.path());
+        m.set_anchored_netting(true);
+        m.observe_anchor(100, 110, now_ms());
+        let ab = m.lookup_note(&pk(&A), &pk(&B), &DenomKey::Erg).unwrap();
+        // Only the stored state is authorized: a stale total or timestamp, or a missing note, records nothing.
+        assert!(matches!(m.authorize_redemption(&pk(&A), &pk(&B), &DenomKey::Erg, 99, ab.timestamp), Err(NoteError::StalePrior)));
+        assert!(matches!(m.authorize_redemption(&pk(&A), &pk(&B), &DenomKey::Erg, 100, ab.timestamp + 1), Err(NoteError::StalePrior)));
+        assert!(matches!(m.authorize_redemption(&pk(&C), &pk(&A), &DenomKey::Erg, 1, 1), Err(NoteError::NotFound)));
+        assert_eq!(m.authorization_floor(&pk(&A), &pk(&B), &DenomKey::Erg).unwrap(), None);
+        // The tracker signs A->B at 100: A->B can no longer be lowered below 100, by a set-off or a transfer.
+        assert_eq!(m.authorize_redemption(&pk(&A), &pk(&B), &DenomKey::Erg, 100, ab.timestamp).unwrap(), 100);
+        let floor_refusal = |r: Result<(), NoteError>| matches!(r, Err(NoteError::OnchainScope(msg))
+            if msg.starts_with("a redemption was authorized on this edge at a total of 100"));
+        assert!(floor_refusal(m.set_off(&DenomKey::Erg, &setoff_edges(100, 100, 30, base() + 3998)).map(|_| ())));
+        assert!(floor_refusal(transfer(&mut m, 100, 50, 20, base() + 2999).map(|_| ())));
+        assert_eq!((total(&m, &A, &B), total(&m, &B, &A), total(&m, &A, &C)), (100, 100, 50), "nothing written");
+        // A new note raises A->B to 130: only the part above the floor can be netted.
+        note(&mut m, &A, &B, 130, base() + 1500);
+        let edges = |d: u64| {
+            let mut e = setoff_edges(130, 100, d, base() + 3998);
+            for edge in e.iter_mut().skip(1) {
+                let msg = crate::schnorr::signing_message(&pk(&B), &pk(&A), &DenomKey::Erg, 100 - d, base() + 3998, &NFT);
+                edge.issuer_signature = crate::schnorr::schnorr_sign(&msg, &B, &pk(&B)).unwrap();
+                edge.recipient_signature = crate::schnorr::schnorr_sign(&msg, &A, &pk(&A)).unwrap();
+            }
+            e
+        };
+        assert!(floor_refusal(m.set_off(&DenomKey::Erg, &edges(31)).map(|_| ())));
+        assert_eq!(m.set_off(&DenomKey::Erg, &edges(30)).unwrap().total_cleared, 60);
+        assert_eq!((total(&m, &A, &B), total(&m, &B, &A)), (100, 70));
+        // Authorizing again never lowers the floor, and the floor survives a restart.
+        let ab = m.lookup_note(&pk(&A), &pk(&B), &DenomKey::Erg).unwrap();
+        assert_eq!(m.authorize_redemption(&pk(&A), &pk(&B), &DenomKey::Erg, 100, ab.timestamp).unwrap(), 100);
+        drop(m);
+        let m = TrackerStateManager::new(dir.path());
+        assert_eq!(m.authorization_floor(&pk(&A), &pk(&B), &DenomKey::Erg).unwrap(), Some(100));
+        assert_eq!(m.authorization_floor(&pk(&B), &pk(&A), &DenomKey::Erg).unwrap(), None);
+        assert!(!m.anchored_netting(), "the setting is the server's, not the store's");
+    }
+
+    #[test]
+    fn the_authorization_floor_holds_on_every_tracker_also_for_edges_never_on_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut m = TrackerStateManager::new(dir.path());
+        seed(&mut m);
+        let ab = m.lookup_note(&pk(&A), &pk(&B), &DenomKey::Erg).unwrap();
+        assert_eq!(m.authorize_redemption(&pk(&A), &pk(&B), &DenomKey::Erg, 100, ab.timestamp).unwrap(), 100);
+        assert!(matches!(m.set_off(&DenomKey::Erg, &setoff_edges(100, 100, 30, base() + 3998)),
+            Err(NoteError::OnchainScope(msg)) if msg.starts_with("a redemption was authorized on this edge")));
+        assert!(matches!(transfer(&mut m, 100, 50, 20, base() + 2999),
+            Err(NoteError::OnchainScope(msg)) if msg.starts_with("a redemption was authorized on this edge")));
+        // Without an authorization the same novations apply (a pure-credit edge).
+        assert_eq!(m.authorization_floor(&pk(&B), &pk(&A), &DenomKey::Erg).unwrap(), None);
+    }
+
+    #[test]
+    fn an_anchor_observation_ages_one_block_per_target_interval() {
+        let o = crate::AnchorObservation { box_creation_height: 100, node_height: 150, observed_at_ms: 1_000_000 };
+        assert_eq!(o.age_blocks_at(1_000_000), 50);
+        assert_eq!(o.age_blocks_at(1_000_001), 51);
+        assert_eq!(o.age_blocks_at(1_000_000 + crate::ERGO_TARGET_BLOCK_MS), 51);
+        assert_eq!(o.age_blocks_at(1_000_000 + crate::ERGO_TARGET_BLOCK_MS + 1), 52);
+        assert_eq!(o.age_blocks_at(0), 50, "a clock behind the observation does not make the box younger");
+        let o = crate::AnchorObservation { box_creation_height: 200, node_height: 150, observed_at_ms: 0 };
+        assert_eq!(o.age_blocks_at(0), 0, "a node behind the box does not underflow");
+    }
+
     #[test]
     fn an_exchange_does_not_write_confirmation_records_back_while_they_failed_to_load() {
         // Both phases of a cross-denomination exchange write the confirmation record of the edge they change. While

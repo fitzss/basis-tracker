@@ -831,6 +831,57 @@ pub struct StoreLoadReport {
     pub confirmations_error: Option<String>,
 }
 
+/// Valun anchored netting: a novation lowers an edge with a committed or
+/// pending on-chain total only while the tracker box on chain is younger than
+/// this many blocks. The reserve contract lets a creditor redeem WITHOUT the
+/// tracker's signature once the tracker box is older than 2160 blocks
+/// (`3 * 720`), so the margin leaves the next tracker box update (which
+/// commits the lowered total) well inside that window.
+pub const ANCHOR_FRESH_BLOCKS: u64 = 1440;
+
+/// Valun anchored netting: the tracker box updater refreshes an unchanged
+/// tracker box once it is this many blocks old, so netting stays available
+/// while nothing changes.
+pub const ANCHOR_KEEPALIVE_BLOCKS: u64 = 720;
+
+/// Valun anchored netting: an observation of the tracker box older than this
+/// (the updater observes it every cycle) is not used; a novation that needs a
+/// fresh tracker box is then refused until the next observation.
+pub const ANCHOR_OBSERVATION_MAX_AGE_MS: u64 = 2 * 3600 * 1000;
+
+/// Ergo's target block interval, used to age an observation between cycles.
+pub const ERGO_TARGET_BLOCK_MS: u64 = 120_000;
+
+/// The refusal of a novation lowering an on-chain edge while the tracker has
+/// no recent observation of its tracker box.
+pub const ANCHOR_UNOBSERVED: &str = "the tracker has no recent observation of its tracker box on chain; lowering an edge with an on-chain total waits for the tracker box updater's next cycle";
+
+/// The tracker box on chain as the tracker box updater last observed it
+/// (Valun anchored netting, [`TrackerStateManager::observe_anchor`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AnchorObservation {
+    /// The tracker box's creation height: what the reserve contract ages
+    /// (`tracker.creationInfo._1`).
+    pub box_creation_height: u64,
+    /// The node's height when it was observed.
+    pub node_height: u64,
+    /// When it was observed (ms since the Unix epoch).
+    pub observed_at_ms: u64,
+}
+
+impl AnchorObservation {
+    /// The tracker box's age in blocks at `now_ms`: its age when observed,
+    /// plus one block per [`ERGO_TARGET_BLOCK_MS`] since then (rounded up).
+    pub fn age_blocks_at(&self, now_ms: u64) -> u64 {
+        let since = now_ms
+            .saturating_sub(self.observed_at_ms)
+            .div_ceil(ERGO_TARGET_BLOCK_MS);
+        self.node_height
+            .saturating_sub(self.box_creation_height)
+            .saturating_add(since)
+    }
+}
+
 /// Why a store must not serve as a pure-credit tracker (design §3.7), from
 /// [`TrackerStateManager::check_pure_credit`]. Its `Display` is the startup
 /// error message.
@@ -922,6 +973,13 @@ pub struct TrackerStateManager {
     /// What opening the store found (undecodable records, failed loading
     /// steps, a confirmation-load failure); see [`Self::load_report`].
     load_report: StoreLoadReport,
+    /// Valun anchored netting (`[server] anchored_netting`): with it on, a
+    /// novation may lower an edge with a committed or pending on-chain total
+    /// ([`Self::check_onchain_scope`]); off, such an edge is refused.
+    anchored_netting: bool,
+    /// The tracker box on chain as last observed ([`Self::observe_anchor`]);
+    /// `None` until the updater's first observation after start.
+    anchor_observation: Option<AnchorObservation>,
     /// Test-only fault-injection hook: while set, `rebuild_tree_canonically`
     /// returns an error without touching the live tree (issue #20 tests).
     #[cfg(test)]
@@ -1000,6 +1058,8 @@ impl TrackerStateManager {
             confirmed_digest: None,
             tree_dirty: false,
             load_report,
+            anchored_netting: false,
+            anchor_observation: None,
             #[cfg(test)]
             fail_tree_rebuild: false,
         };
@@ -1173,6 +1233,8 @@ impl TrackerStateManager {
             confirmed_digest: None,
             tree_dirty: false,
             load_report: StoreLoadReport::default(),
+            anchored_netting: false,
+            anchor_observation: None,
             #[cfg(test)]
             fail_tree_rebuild: false,
         };
@@ -1690,6 +1752,134 @@ impl TrackerStateManager {
             Ok(())
         } else {
             Err(refusal)
+        }
+    }
+
+    /// Turn Valun anchored netting on or off (`[server] anchored_netting`):
+    /// with it on, a novation may lower an edge with a committed or pending
+    /// on-chain total ([`Self::check_onchain_scope`]); off, such an edge is
+    /// refused as before.
+    pub fn set_anchored_netting(&mut self, on: bool) {
+        self.anchored_netting = on;
+    }
+
+    /// Whether Valun anchored netting is on.
+    pub fn anchored_netting(&self) -> bool {
+        self.anchored_netting
+    }
+
+    /// Record the tracker box on chain as the tracker box updater observed it
+    /// (its creation height, the node's height, when).
+    pub fn observe_anchor(
+        &mut self,
+        box_creation_height: u64,
+        node_height: u64,
+        observed_at_ms: u64,
+    ) {
+        self.anchor_observation = Some(AnchorObservation {
+            box_creation_height,
+            node_height,
+            observed_at_ms,
+        });
+    }
+
+    /// The latest observation of the tracker box on chain since start, if any.
+    pub fn anchor_observation(&self) -> Option<AnchorObservation> {
+        self.anchor_observation
+    }
+
+    /// Record a redemption authorization (Valun anchored netting): the tracker
+    /// is about to sign the note message of the stored note (issuer,
+    /// recipient, denomination) at exactly (`total_debt`, `timestamp`). The
+    /// edge's authorization floor is raised to `total_debt` and synced to disk
+    /// before this returns; every site that signs a note message with the
+    /// tracker key calls it first, so no novation can later lower the edge
+    /// below a total the tracker signed. `NotFound` when there is no such
+    /// note; `StalePrior` when the stored note is not at those values any
+    /// more (it moved since it was read: read it again). Returns the floor.
+    pub fn authorize_redemption(
+        &mut self,
+        issuer_pubkey: &PubKey,
+        recipient_pubkey: &PubKey,
+        denomination: &DenomKey,
+        total_debt: u64,
+        timestamp: u64,
+    ) -> Result<u64, NoteError> {
+        let note = self.lookup_note(issuer_pubkey, recipient_pubkey, denomination)?;
+        if note.amount_collected != total_debt || note.timestamp != timestamp {
+            return Err(NoteError::StalePrior);
+        }
+        let key = NoteKey::from_assets(issuer_pubkey, recipient_pubkey, denomination);
+        self.storage
+            .raise_authorization_floor(&key.key_hash, total_debt)
+    }
+
+    /// The edge's authorization floor: the highest total the tracker signed a
+    /// redemption authorization for on it, if any.
+    pub fn authorization_floor(
+        &self,
+        issuer_pubkey: &PubKey,
+        recipient_pubkey: &PubKey,
+        denomination: &DenomKey,
+    ) -> Result<Option<u64>, NoteError> {
+        let key = NoteKey::from_assets(issuer_pubkey, recipient_pubkey, denomination);
+        self.storage.authorization_floor(&key.key_hash)
+    }
+
+    /// The on-chain scope check of a novation lowering the edge `key_hash`.
+    /// An edge with no committed or pending on-chain total passes. One with
+    /// such a total is refused with `scope_refusal` unless anchored netting is
+    /// on; with it on, the tracker box on chain must be fresh: observed by the
+    /// updater within [`ANCHOR_OBSERVATION_MAX_AGE_MS`] and younger than
+    /// [`ANCHOR_FRESH_BLOCKS`]. A creditor then still needs the tracker's
+    /// signature to redeem (the reserve contract waives it only for a tracker
+    /// box older than 2160 blocks), the tracker signs only stored notes, and
+    /// the next tracker box update commits the lowered total.
+    fn check_onchain_scope(
+        &self,
+        key_hash: &NoteKeyBytes,
+        scope_refusal: &str,
+        now_ms: u64,
+    ) -> Result<(), NoteError> {
+        let onchain = self.confirmations.get(key_hash).is_some_and(|c| {
+            c.confirmed_total_debt.is_some() || c.pending_total_debt.is_some()
+        });
+        if !onchain {
+            return Ok(());
+        }
+        if !self.anchored_netting {
+            return Err(NoteError::OnchainScope(scope_refusal.to_string()));
+        }
+        let obs = match self.anchor_observation {
+            Some(obs) if now_ms.saturating_sub(obs.observed_at_ms) <= ANCHOR_OBSERVATION_MAX_AGE_MS => obs,
+            _ => return Err(NoteError::OnchainScope(ANCHOR_UNOBSERVED.to_string())),
+        };
+        let age = obs.age_blocks_at(now_ms);
+        if age >= ANCHOR_FRESH_BLOCKS {
+            return Err(NoteError::OnchainScope(format!(
+                "the tracker box on chain is about {} blocks old; lowering an edge with an on-chain total needs it younger than {} blocks (it resumes after the next tracker box update)",
+                age, ANCHOR_FRESH_BLOCKS
+            )));
+        }
+        Ok(())
+    }
+
+    /// The authorization floor check of a novation lowering the edge
+    /// `key_hash` to `new_total` (on every tracker): refused when the tracker
+    /// signed a redemption authorization on the edge at a higher total. Such a
+    /// signature redeems while a tracker box commits that total, so the edge
+    /// must never be lowered below it.
+    fn check_authorization_floor(
+        &self,
+        key_hash: &NoteKeyBytes,
+        new_total: u64,
+    ) -> Result<(), NoteError> {
+        match self.storage.authorization_floor(key_hash)? {
+            Some(floor) if new_total < floor => Err(NoteError::OnchainScope(format!(
+                "a redemption was authorized on this edge at a total of {}; a novation may not lower it below that (to {})",
+                floor, new_total
+            ))),
+            _ => Ok(()),
         }
     }
 
@@ -2638,13 +2828,13 @@ impl TrackerStateManager {
         self.require_known_onchain_state()?;
         let from_key_hash =
             NoteKey::from_assets(issuer_pubkey, from_recipient_pubkey, denomination).key_hash;
-        if let Some(c) = self.confirmations.get(&from_key_hash) {
-            if c.confirmed_total_debt.is_some() || c.pending_total_debt.is_some() {
-                return Err(NoteError::OnchainScope(
-                    "the old creditor's edge has a committed or pending on-chain total; lowering it needs the two-phase path (the decrease committed before the increase applies), which is not implemented yet".to_string(),
-                ));
-            }
-        }
+        // Valun anchored netting: with it on, an on-chain from-edge may be
+        // lowered while the tracker box is fresh (`check_onchain_scope`).
+        self.check_onchain_scope(
+            &from_key_hash,
+            "the old creditor's edge has a committed or pending on-chain total; lowering it needs the two-phase path (the decrease committed before the increase applies), which is not implemented yet",
+            current_time,
+        )?;
 
         // 8. The stored states (total, timestamp) the creditors' prior
         // acknowledgments cover: (0, 0) for an absent to-edge.
@@ -2673,6 +2863,8 @@ impl TrackerStateManager {
                 from_new_total, from_note.amount_redeemed
             )));
         }
+        // Never below a total the tracker signed a redemption authorization for.
+        self.check_authorization_floor(&from_key_hash, from_new_total)?;
         let to_new_total = to_prior.checked_add(amount).ok_or(NoteError::AmountOverflow)?;
 
         // 10. Both edges move forward in time.
@@ -2997,13 +3189,12 @@ impl TrackerStateManager {
             let key = NoteKey::from_assets(&e.issuer_pubkey, &e.recipient_pubkey, denomination);
             // Unknown while the confirmation records failed to load: then refused.
             self.require_known_onchain_state()?;
-            if let Some(c) = self.confirmations.get(&key.key_hash) {
-                if c.confirmed_total_debt.is_some() || c.pending_total_debt.is_some() {
-                    return Err(NoteError::OnchainScope(
-                        "an edge has a committed or pending on-chain total; lowering it needs the two-phase path, which is not implemented yet".to_string(),
-                    ));
-                }
-            }
+            // Valun anchored netting (`check_onchain_scope`).
+            self.check_onchain_scope(
+                &key.key_hash,
+                "an edge has a committed or pending on-chain total; lowering it needs the two-phase path, which is not implemented yet",
+                current_time,
+            )?;
             let new_total = note.amount_collected.checked_sub(e.decrease).ok_or_else(|| {
                 NoteError::InvalidSetOff(format!(
                     "a decrease of {} exceeds the edge's total of {}",
@@ -3016,6 +3207,8 @@ impl TrackerStateManager {
                     new_total, note.amount_redeemed
                 )));
             }
+            // Never below a total the tracker signed a redemption authorization for.
+            self.check_authorization_floor(&key.key_hash, new_total)?;
             if e.timestamp <= note.timestamp {
                 return Err(NoteError::PastTimestamp);
             }

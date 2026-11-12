@@ -550,6 +550,25 @@ pub enum TrackerCommand {
         height: u64,
         response_tx: tokio::sync::oneshot::Sender<Result<usize, basis_store::NoteError>>,
     },
+    /// Valun anchored netting: record a redemption authorization for the
+    /// stored note at exactly (`total_debt`, `timestamp`), durably, before a
+    /// tracker signature over its note message is released
+    /// (`TrackerStateManager::authorize_redemption`); answers the edge's floor.
+    AuthorizeRedemption {
+        issuer_pubkey: basis_store::PubKey,
+        recipient_pubkey: basis_store::PubKey,
+        denomination: basis_store::DenomKey,
+        total_debt: u64,
+        timestamp: u64,
+        response_tx: tokio::sync::oneshot::Sender<Result<u64, basis_store::NoteError>>,
+    },
+    /// Valun anchored netting: the tracker box on chain as the tracker box
+    /// updater observed it (`TrackerStateManager::observe_anchor`).
+    ObserveAnchor {
+        box_creation_height: u64,
+        node_height: u64,
+        response_tx: tokio::sync::oneshot::Sender<()>,
+    },
     /// The number of edges whose confirmation record has a committed or pending
     /// on-chain total (`GET /capabilities` `onchain_edges`).
     OnchainEdgeCount {
@@ -824,6 +843,30 @@ impl std::fmt::Debug for TrackerCommand {
                 .field("digest", &Hex(digest))
                 .field("box_id", &Text(box_id))
                 .field("height", height)
+                .finish_non_exhaustive(),
+            TrackerCommand::AuthorizeRedemption {
+                issuer_pubkey,
+                recipient_pubkey,
+                denomination,
+                total_debt,
+                timestamp,
+                ..
+            } => f
+                .debug_struct("AuthorizeRedemption")
+                .field("issuer_pubkey", &Hex(issuer_pubkey))
+                .field("recipient_pubkey", &Hex(recipient_pubkey))
+                .field("denomination", &DenomId(denomination))
+                .field("total_debt", total_debt)
+                .field("timestamp", timestamp)
+                .finish_non_exhaustive(),
+            TrackerCommand::ObserveAnchor {
+                box_creation_height,
+                node_height,
+                ..
+            } => f
+                .debug_struct("ObserveAnchor")
+                .field("box_creation_height", box_creation_height)
+                .field("node_height", node_height)
                 .finish_non_exhaustive(),
             TrackerCommand::OnchainEdgeCount { .. } => {
                 f.debug_struct("OnchainEdgeCount").finish_non_exhaustive()

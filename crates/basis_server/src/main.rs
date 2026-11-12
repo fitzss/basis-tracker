@@ -100,6 +100,15 @@ async fn main() {
     // tracker thread refuses to start on a store with on-chain state or
     // unreadable records (see `basis_server::tracker_startup`).
     let pure_credit = config.server.pure_credit;
+    // Valun anchored netting (TR-15): an on-chain tracker only.
+    let anchored_netting = config.server.anchored_netting;
+    if anchored_netting && pure_credit {
+        tracing::error!("[server] anchored_netting needs an on-chain tracker; it cannot be combined with pure_credit");
+        std::process::exit(1);
+    }
+    if anchored_netting {
+        tracing::info!("anchored netting: novations may lower edges with on-chain totals while the tracker box is fresh, never below a redemption authorization");
+    }
     if pure_credit {
         tracing::info!(
             "pure_credit mode: the Ergo scanner, the tracker scanner and the tracker box updater are not started"
@@ -295,7 +304,8 @@ async fn main() {
         use basis_store::RedemptionManager;
 
         tracing::debug!("Tracker thread started");
-        let tracker = TrackerStateManager::new(&data_dir_for_tracker_thread);
+        let mut tracker = TrackerStateManager::new(&data_dir_for_tracker_thread);
+        tracker.set_anchored_netting(anchored_netting);
 
         // A pure-credit tracker refuses to start on a store with on-chain state
         // or unreadable records; any tracker refuses novations while the
@@ -684,6 +694,37 @@ async fn main() {
                         .reconcile_with_confirmed_digest(&digest, &box_id, height);
                     let _ = response_tx.send(result);
                 }
+                TrackerCommand::AuthorizeRedemption {
+                    issuer_pubkey,
+                    recipient_pubkey,
+                    denomination,
+                    total_debt,
+                    timestamp,
+                    response_tx,
+                } => {
+                    let result = redemption_manager.tracker.authorize_redemption(
+                        &issuer_pubkey,
+                        &recipient_pubkey,
+                        &denomination,
+                        total_debt,
+                        timestamp,
+                    );
+                    let _ = response_tx.send(result);
+                }
+                TrackerCommand::ObserveAnchor {
+                    box_creation_height,
+                    node_height,
+                    response_tx,
+                } => {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    redemption_manager
+                        .tracker
+                        .observe_anchor(box_creation_height, node_height, now_ms);
+                    let _ = response_tx.send(());
+                }
                 TrackerCommand::OnchainEdgeCount { response_tx } => {
                     let _ = response_tx.send(redemption_manager.tracker.onchain_edge_count());
                 }
@@ -758,6 +799,7 @@ async fn main() {
             change_address: config.get_change_address().ok(),
             tracker_secret_key: config.tracker_secret_key_bytes(),
             min_confirmation_depth: config.confirmation.min_depth,
+            keepalive: anchored_netting,
             reserve_contract_addresses: vec![
                 config.ergo.basis_reserve_contract_p2s.clone(),
                 config.ergo.basis_token_reserve_contract_p2s.clone(),

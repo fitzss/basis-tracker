@@ -695,6 +695,7 @@ async fn create_test_app(
             reserve_creation_max_erg_nano: 10_000_000_000,
             reserve_creation_max_token_amount: 1_000_000_000,
             pure_credit: false,
+            anchored_netting: false,
             redemption_build_max_per_pair_per_hour: 60,
         },
         ergo: config::ErgoConfig {
@@ -801,6 +802,7 @@ async fn create_test_app_with_policy_routes(
             reserve_creation_max_erg_nano: 10_000_000_000,
             reserve_creation_max_token_amount: 1_000_000_000,
             pure_credit: false,
+            anchored_netting: false,
             redemption_build_max_per_pair_per_hour: 60,
         },
         ergo: config::ErgoConfig {
@@ -913,6 +915,7 @@ async fn create_test_app_with_all_routes(
             reserve_creation_max_erg_nano: 10_000_000_000,
             reserve_creation_max_token_amount: 1_000_000_000,
             pure_credit: false,
+            anchored_netting: false,
             redemption_build_max_per_pair_per_hour: 60,
         },
         ergo: config::ErgoConfig {

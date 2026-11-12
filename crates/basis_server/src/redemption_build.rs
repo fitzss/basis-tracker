@@ -1178,6 +1178,19 @@ async fn build_redemption_inner(
 
     // Tracker signature (context var #6), signed locally with the configured tracker secret.
     let tracker_signature: Vec<u8> = if !payload.emergency {
+        // Valun anchored netting: the authorization is recorded before the signature exists.
+        if let Err((code, msg)) = crate::api::record_redemption_authorization(
+            state,
+            &issuer_pk,
+            &recipient_pk,
+            &note.denomination,
+            total_debt,
+            note.timestamp,
+        )
+        .await
+        {
+            return api_err(code, msg);
+        }
         let tracker_secret = match state.config.tracker_secret_key_bytes() {
             Some(s) => s,
             None => {

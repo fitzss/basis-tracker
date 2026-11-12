@@ -71,6 +71,14 @@ pub struct ServerConfig {
     /// `ServerConfig` does not deny unknown fields, so older binaries ignore it.
     #[serde(default)]
     pub pure_credit: bool,
+    /// Valun anchored netting (`[server] anchored_netting = true`; default
+    /// false; not with `pure_credit`): debt transfers and set-offs may lower
+    /// edges with a committed or pending on-chain total while the tracker box
+    /// on chain is fresh, never below a total the tracker signed a redemption
+    /// authorization for, and the tracker box updater refreshes an unchanged
+    /// tracker box before it ages. `GET /capabilities` reports it.
+    #[serde(default)]
+    pub anchored_netting: bool,
 }
 
 fn default_reserve_creation_max_erg_nano() -> u64 {
@@ -891,6 +899,7 @@ mod tests {
                 reserve_creation_max_erg_nano: default_reserve_creation_max_erg_nano(),
                 reserve_creation_max_token_amount: default_reserve_creation_max_token_amount(),
                 pure_credit: false,
+                anchored_netting: false,
                 redemption_build_max_per_pair_per_hour:
                     default_redemption_build_max_per_pair_per_hour(),
             },
@@ -982,6 +991,7 @@ mod tests {
                 reserve_creation_max_erg_nano: default_reserve_creation_max_erg_nano(),
                 reserve_creation_max_token_amount: default_reserve_creation_max_token_amount(),
                 pure_credit: false,
+                anchored_netting: false,
                 redemption_build_max_per_pair_per_hour:
                     default_redemption_build_max_per_pair_per_hour(),
             },
@@ -1112,6 +1122,7 @@ mod tests {
                 reserve_creation_max_erg_nano: default_reserve_creation_max_erg_nano(),
                 reserve_creation_max_token_amount: default_reserve_creation_max_token_amount(),
                 pure_credit: false,
+                anchored_netting: false,
                 redemption_build_max_per_pair_per_hour:
                     default_redemption_build_max_per_pair_per_hour(),
             },

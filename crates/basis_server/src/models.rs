@@ -387,6 +387,27 @@ pub struct TrackerCapabilities {
     /// Why debt transfers and set-offs are refused (503 `novations_disabled`),
     /// or `null`.
     pub novations_disabled_reason: Option<String>,
+    /// Valun anchored netting, present only when `[server] anchored_netting`
+    /// is on (a tracker without it reports exactly the v3.2 object).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchored_netting: Option<AnchoredNettingCapability>,
+}
+
+/// Valun anchored netting, version 1 (TR-15): debt transfers and set-offs may
+/// lower edges with a committed or pending on-chain total.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchoredNettingCapability {
+    pub version: u32,
+    /// A novation never lowers an edge below a total the tracker signed a
+    /// redemption authorization for (on every tracker).
+    pub authorization_floor: bool,
+    /// An edge with an on-chain total is lowered only while the tracker box on
+    /// chain is younger than this many blocks.
+    pub fresh_blocks: u64,
+    /// The tracker box updater refreshes an unchanged tracker box this old.
+    pub keepalive_blocks: u64,
+    /// An observation of the tracker box older than this is not used.
+    pub observation_max_age_ms: u64,
 }
 
 /// Bound notes: residue 997, version 3 (tracker v3.2): the issuer's prior
@@ -458,6 +479,7 @@ impl TrackerCapabilities {
         pure_credit: bool,
         onchain_edges: u64,
         novations_disabled_reason: Option<String>,
+        anchored_netting: bool,
     ) -> Self {
         let names = |slots: &[&str]| slots.iter().map(|s| s.to_string()).collect::<Vec<_>>();
         Self {
@@ -508,6 +530,13 @@ impl TrackerCapabilities {
             },
             onchain_edges,
             novations_disabled_reason,
+            anchored_netting: anchored_netting.then(|| AnchoredNettingCapability {
+                version: 1,
+                authorization_floor: true,
+                fresh_blocks: basis_store::ANCHOR_FRESH_BLOCKS,
+                keepalive_blocks: basis_store::ANCHOR_KEEPALIVE_BLOCKS,
+                observation_max_age_ms: basis_store::ANCHOR_OBSERVATION_MAX_AGE_MS,
+            }),
         }
     }
 }

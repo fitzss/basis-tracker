@@ -181,6 +181,7 @@ pub async fn get_capabilities(
             state.config.server.pure_credit,
             onchain_edges,
             state.novations_disabled_reason.clone(),
+            state.config.server.anchored_netting,
         ),
     }))
 }
@@ -4503,6 +4504,63 @@ async fn lookup_stored_note(
     }
 }
 
+/// Valun anchored netting (TR-15): record a redemption authorization, durably
+/// and in the tracker thread, for the stored note at exactly (`total_debt`,
+/// `timestamp`) BEFORE a tracker signature over that note message is released.
+/// Every site that signs a note message with the tracker key calls this first,
+/// so no debt transfer or set-off can later lower the edge below a total the
+/// tracker signed. Answers the edge's floor, or the status and message to
+/// refuse the request with (409 when the note moved since it was read).
+pub(crate) async fn record_redemption_authorization(
+    state: &AppState,
+    issuer_pubkey: &basis_store::PubKey,
+    recipient_pubkey: &basis_store::PubKey,
+    denomination: &basis_store::DenomKey,
+    total_debt: u64,
+    timestamp: u64,
+) -> Result<u64, (StatusCode, String)> {
+    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    if state
+        .tx
+        .send(TrackerCommand::AuthorizeRedemption {
+            issuer_pubkey: *issuer_pubkey,
+            recipient_pubkey: *recipient_pubkey,
+            denomination: *denomination,
+            total_debt,
+            timestamp,
+            response_tx,
+        })
+        .await
+        .is_err()
+    {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Tracker thread unavailable".to_string(),
+        ));
+    }
+    match response_rx.await {
+        Ok(Ok(floor)) => Ok(floor),
+        Ok(Err(basis_store::NoteError::StalePrior)) => Err((
+            StatusCode::CONFLICT,
+            "the note changed while the request was handled; read it again".to_string(),
+        )),
+        Ok(Err(basis_store::NoteError::NotFound)) => {
+            Err((StatusCode::NOT_FOUND, "Note not found".to_string()))
+        }
+        Ok(Err(e)) => {
+            tracing::error!("Recording a redemption authorization failed: {:?}", e);
+            Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "could not record the redemption authorization".to_string(),
+            ))
+        }
+        Err(_) => Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Tracker thread did not respond".to_string(),
+        )),
+    }
+}
+
 // Request tracker signature for redemption
 // Following specs/server/redemption_state_spec.md - POST /tracker/signature
 #[axum::debug_handler]
@@ -4756,6 +4814,20 @@ pub async fn request_tracker_signature(
     );
 
     let message_to_sign = hex::encode(&message_to_sign_bytes);
+
+    // Valun anchored netting: the authorization is recorded before the signature exists.
+    if let Err((code, msg)) = record_redemption_authorization(
+        &state,
+        &issuer_pubkey_array,
+        &recipient_pubkey_array,
+        &stored_note.denomination,
+        stored_note.amount_collected,
+        stored_note.timestamp,
+    )
+    .await
+    {
+        return (code, Json(crate::models::error_response(msg)));
+    }
 
     // Try local signing first if tracker secret key is configured
     let tracker_signature = if let Some(tracker_secret) = state.config.tracker_secret_key_bytes() {
@@ -5013,6 +5085,20 @@ async fn get_tracker_signature_for_redemption(
         stored_note.timestamp,
         &stored_note.tracker_nft_id,
     );
+
+    // Valun anchored netting: the authorization is recorded before the signature exists.
+    if let Err((code, msg)) = record_redemption_authorization(
+        state,
+        &issuer_pubkey_array,
+        &recipient_pubkey_array,
+        &stored_note.denomination,
+        stored_note.amount_collected,
+        stored_note.timestamp,
+    )
+    .await
+    {
+        return Err((code, Json(crate::models::error_response(msg))));
+    }
 
     // Check if we have a tracker secret key for local signing
     if let Some(tracker_secret) = state.config.tracker_secret_key_bytes() {
@@ -5430,6 +5516,20 @@ pub async fn prepare_redemption(
     );
 
     let message_to_sign = hex::encode(&message_to_sign_bytes);
+
+    // Valun anchored netting: the authorization is recorded before the signature exists.
+    if let Err((code, msg)) = record_redemption_authorization(
+        &state,
+        &issuer_pubkey_array,
+        &recipient_pubkey_array,
+        &stored_note.denomination,
+        total_debt,
+        stored_note.timestamp,
+    )
+    .await
+    {
+        return (code, Json(crate::models::error_response(msg)));
+    }
 
     // Convert tracker public key to P2PK address format for the Ergo node API
     use ergo_lib::ergo_chain_types::EcPoint;

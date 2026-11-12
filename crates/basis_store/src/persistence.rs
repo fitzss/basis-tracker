@@ -52,6 +52,12 @@ pub struct NoteStorage {
     /// so data written by older binaries opens unchanged, and older binaries
     /// ignore it.
     bound_only_partition: fjall::Partition,
+    /// `redemption_authorizations` (Valun anchored netting): per edge, the
+    /// highest total the tracker signed a redemption authorization (a tracker
+    /// signature on the note message) for, keyed by the 32-byte debt key, the
+    /// total as 8 bytes big-endian. A novation never lowers an edge below it.
+    /// Created when missing; older binaries ignore it.
+    redemption_authorizations_partition: fjall::Partition,
     /// Test-only fault-injection hook: while set, the atomic exchange commit
     /// methods return an error without writing anything (issue #20 tests).
     #[cfg(test)]
@@ -266,6 +272,15 @@ impl NoteStorage {
                 ))
             })?;
 
+        let redemption_authorizations_partition = keyspace
+            .open_partition("redemption_authorizations", PartitionCreateOptions::default())
+            .map_err(|e| {
+                NoteError::StorageError(format!(
+                    "Failed to open redemption authorizations partition: {}",
+                    e
+                ))
+            })?;
+
         Ok(Self {
             keyspace,
             notes_partition,
@@ -275,6 +290,7 @@ impl NoteStorage {
             reserve_avl_journal_partition,
             pending_exchanges_partition,
             bound_only_partition,
+            redemption_authorizations_partition,
             #[cfg(test)]
             fail_exchange_commits: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
@@ -752,6 +768,84 @@ impl NoteStorage {
         batch
             .commit()
             .map_err(|e| NoteError::StorageError(format!("Failed to commit exchange apply: {}", e)))
+    }
+
+    /// The highest total a redemption authorization (a tracker signature on
+    /// the note message) was issued for on the edge with this debt key, if
+    /// any (Valun anchored netting). A malformed record is an error, so a
+    /// novation that checks it is refused (fail closed).
+    pub fn authorization_floor(&self, key_bytes: &NoteKeyBytes) -> Result<Option<u64>, NoteError> {
+        match self.redemption_authorizations_partition.get(key_bytes) {
+            Ok(Some(value)) => match <[u8; 8]>::try_from(value.as_ref()) {
+                Ok(bytes) => Ok(Some(u64::from_be_bytes(bytes))),
+                Err(_) => Err(NoteError::StorageError(format!(
+                    "malformed redemption authorization record ({} bytes)",
+                    value.len()
+                ))),
+            },
+            Ok(None) => Ok(None),
+            Err(e) => Err(NoteError::StorageError(format!(
+                "Failed to read redemption authorizations: {}",
+                e
+            ))),
+        }
+    }
+
+    /// Raise the edge's authorization floor to at least `total` and sync the
+    /// journal to disk before returning, so that a tracker signature released
+    /// after this returned Ok is never left unrecorded by a crash. Returns the
+    /// floor now stored.
+    pub fn raise_authorization_floor(
+        &self,
+        key_bytes: &NoteKeyBytes,
+        total: u64,
+    ) -> Result<u64, NoteError> {
+        let current = self.authorization_floor(key_bytes)?;
+        let floor = current.map_or(total, |c| c.max(total));
+        if current != Some(floor) {
+            self.redemption_authorizations_partition
+                .insert(key_bytes, floor.to_be_bytes())
+                .map_err(|e| {
+                    NoteError::StorageError(format!(
+                        "Failed to store redemption authorization: {}",
+                        e
+                    ))
+                })?;
+        }
+        self.keyspace
+            .persist(fjall::PersistMode::SyncAll)
+            .map_err(|e| {
+                NoteError::StorageError(format!(
+                    "Failed to sync redemption authorization: {}",
+                    e
+                ))
+            })?;
+        Ok(floor)
+    }
+
+    /// Every edge's authorization floor, as (debt key, floor).
+    pub fn all_authorization_floors(&self) -> Result<Vec<(NoteKeyBytes, u64)>, NoteError> {
+        let mut out = Vec::new();
+        for entry in self.redemption_authorizations_partition.iter() {
+            let (key, value) = entry.map_err(|e| {
+                NoteError::StorageError(format!(
+                    "Failed to iterate redemption authorizations: {}",
+                    e
+                ))
+            })?;
+            match (
+                <[u8; 32]>::try_from(key.as_ref()),
+                <[u8; 8]>::try_from(value.as_ref()),
+            ) {
+                (Ok(k), Ok(v)) => out.push((k, u64::from_be_bytes(v))),
+                _ => {
+                    return Err(NoteError::StorageError(
+                        "malformed redemption authorization record".to_string(),
+                    ))
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Is the edge with this debt key bound-only (changed by a novation)?

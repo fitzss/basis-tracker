@@ -196,6 +196,10 @@ pub struct TrackerBoxUpdateConfig {
     /// tracker box. Token-backed reserves store the tracker NFT in R6, so
     /// they are returned by `byTokenId` queries and must be filtered out.
     pub reserve_contract_addresses: Vec<String>,
+    /// Valun anchored netting: refresh an unchanged tracker box once it is
+    /// `basis_store::ANCHOR_KEEPALIVE_BLOCKS` old, so it never ages into the
+    /// reserve contract's emergency window while nothing changes.
+    pub keepalive: bool,
 }
 
 impl Default for TrackerBoxUpdateConfig {
@@ -211,6 +215,7 @@ impl Default for TrackerBoxUpdateConfig {
             tracker_secret_key: None,
             min_confirmation_depth: 2,
             reserve_contract_addresses: Vec::new(),
+            keepalive: false,
         }
     }
 }
@@ -500,6 +505,33 @@ impl TrackerBoxUpdater {
             // Refresh the confirmed box id in shared state from the live node.
             shared_state.set_tracker_box_id(tracker_box.box_id.clone());
 
+            // Valun anchored netting: tell the tracker how old the tracker box on
+            // chain is (a novation lowering an on-chain edge needs it fresh), and
+            // refresh it when it is due although nothing changed.
+            let node_height = Self::get_node_height(&config).await.ok().map(|h| h as u64);
+            if let (Some(h), Some(tx)) = (node_height, cmd_tx.as_ref()) {
+                let (rtx, rrx) = tokio::sync::oneshot::channel();
+                let _ = tx
+                    .send(crate::TrackerCommand::ObserveAnchor {
+                        box_creation_height: tracker_box.creation_height as u64,
+                        node_height: h,
+                        response_tx: rtx,
+                    })
+                    .await;
+                let _ = rrx.await;
+            }
+            let keepalive_due = config.keepalive
+                && node_height.is_some_and(|h| {
+                    h.saturating_sub(tracker_box.creation_height as u64)
+                        >= basis_store::ANCHOR_KEEPALIVE_BLOCKS
+                });
+            if keepalive_due {
+                info!(
+                    "Tracker box {} is due for a keep-alive refresh (created at height {})",
+                    tracker_box.box_id, tracker_box.creation_height
+                );
+            }
+
             // Reorg re-validation: if the box previously treated as confirmed is no
             // longer the one carrying the tracker NFT, the confirming update was
             // orphaned (or the chain was reorganized). Revert any pending notes so
@@ -559,7 +591,7 @@ impl TrackerBoxUpdater {
                         // restart); evaluate staged exchanges now.
                         Self::process_pending_exchanges(&config, &cmd_tx).await;
 
-                        if onchain_digest == current_digest.as_slice() {
+                        if onchain_digest == current_digest.as_slice() && !keepalive_due {
                             info!("On-chain tracker box already has current AVL root digest");
                             last_submitted_digest = Some(current_digest);
                             continue;
@@ -572,7 +604,7 @@ impl TrackerBoxUpdater {
             // and never confirmed, skip submitting a new one (the confirmation
             // check at the top of the loop handles the in-flight tx).
             if let Some(last) = last_submitted_digest {
-                if last == current_digest {
+                if last == current_digest && !keepalive_due {
                     info!("AVL root digest unchanged, skipping redundant update");
                     continue;
                 }
