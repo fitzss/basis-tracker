@@ -1111,7 +1111,7 @@ impl TrackerStateManager {
         Ok(())
     }
 
-    /// Apply all stored notes to `tree` in canonical (timestamp-sorted) order.
+    /// Apply all stored notes to `tree` in canonical (debt-key) order.
     /// Shared by `rebuild_avl_tree` (in-place, at startup) and
     /// `rebuild_tree_canonically` (into a fresh tree, swapped in on success).
     fn populate_tree_from_storage(
@@ -1122,9 +1122,16 @@ impl TrackerStateManager {
             .get_all_notes_with_issuer()
             .map_err(|e| NoteError::StorageError(format!("Failed to get all notes: {:?}", e)))?;
 
-        // AVL tree structure depends on insertion order, so notes must be
-        // inserted in the canonical chronological order every rebuild uses.
-        notes_with_issuer.sort_by_key(|(_, note)| note.timestamp);
+        // AVL tree structure depends on insertion order. TR-19 (fix inbox
+        // #17): every tree that must reproduce a committed digest (the live
+        // tree, its rebuild at startup, and the committed tree a proof is
+        // built from) inserts its keys in debt-key order, so a digest depends
+        // only on the (key, value) pairs, never on when the notes arrived.
+        // The earlier timestamp order moved an edge each time it was raised,
+        // while the live tree kept it where it was first inserted.
+        notes_with_issuer.sort_by_key(|(issuer_pubkey, note)| {
+            NoteKey::from_assets(issuer_pubkey, &note.recipient_pubkey, &note.denomination).to_bytes()
+        });
 
         for (issuer_pubkey, note) in &notes_with_issuer {
             let key =
@@ -1410,28 +1417,31 @@ impl TrackerStateManager {
             current_time,
         )?;
 
-        // Value is just the totalDebt (amount_collected) as 8-byte big-endian
-        // This matches the contract spec: hash(A||B) -> totalDebt
-        let value_bytes = note.amount_collected.to_be_bytes().to_vec();
-
         // Persist FIRST (a single atomic batch inside store_note): a storage
         // failure then leaves nothing changed anywhere. The in-memory tree is
-        // updated after, so a tree failure leaves storage merely AHEAD of the
+        // rebuilt after, so a tree failure leaves storage merely AHEAD of the
         // tree — the safe direction: the committed digest lacks a note the
         // tracker cannot prove yet, which is indistinguishable from the normal
         // "local, not yet committed" state, and the dirty flag makes
         // update_state rebuild the tree from storage before the next commit.
         // (The reverse order committed debt the tracker had no record of —
         // issue #20 follow-up.)
+        //
+        // TR-19 (fix inbox #17): the live tree is REBUILT in canonical
+        // (debt-key) order, not updated in place. An in-place update kept a
+        // raised edge where it was first inserted, so the live digest (the
+        // one the tracker anchors) stopped matching any rebuild from storage
+        // and every committed proof failed with "Committed tree digest
+        // mismatch". Each key's value is still its totalDebt
+        // (amount_collected) as 8-byte big-endian: hash(A||B) -> totalDebt.
         self.require_later_timestamp(issuer_pubkey, &note_to_store)?;
         self.storage.store_note(issuer_pubkey, &note_to_store)?;
-        if let Err(e) = self.avl_state.update(key_bytes.clone(), value_bytes) {
-            self.tree_dirty = true;
+        if let Err(e) = self.rebuild_tree_canonically() {
             tracing::error!(
-                "Note stored but the live tree update failed; the tree is stale and will be rebuilt from storage before the next digest update: {:?}",
+                "Note stored but the live tree rebuild failed; the tree is stale and will be rebuilt from storage before the next digest update: {:?}",
                 e
             );
-            return Err(NoteError::StorageError(e.to_string()));
+            return Err(e);
         }
         self.update_state();
 
@@ -2175,9 +2185,8 @@ impl TrackerStateManager {
             Err(e) => return Err(e),
         }
 
-        // Prepare AVL tree key: the denomination-derived debt key
+        // The denomination-derived debt key
         let key = NoteKey::from_assets(issuer_pubkey, &note.recipient_pubkey, &note.denomination);
-        let key_bytes = key.to_bytes();
 
         // The residue and bound-only rules of `add_note`, after every existing
         // check. This path takes no prior acknowledgment, so it can write
@@ -2189,24 +2198,19 @@ impl TrackerStateManager {
             return Err(NoteError::BoundNoteRequired);
         }
 
-        // Value is just the totalDebt (amount_collected) as 8-byte big-endian
-        // This matches the contract spec: hash(A||B) -> totalDebt
-        let value_bytes = note.amount_collected.to_be_bytes().to_vec();
-
-        // Persist FIRST, then update the in-memory tree — same ordering and
-        // rationale as `add_note` (issue #20 follow-up): a storage failure
-        // leaves nothing changed; a tree failure leaves storage safely ahead
-        // and sets the dirty flag so the tree is rebuilt before the next
-        // digest update.
+        // Persist FIRST, then rebuild the in-memory tree in canonical order
+        // — same ordering and rationale as `add_note` (issue #20
+        // follow-up; TR-19, fix inbox #17): a storage failure leaves nothing
+        // changed; a tree failure leaves storage safely ahead and sets the
+        // dirty flag so the tree is rebuilt before the next digest update.
         self.require_later_timestamp(issuer_pubkey, &note_to_store)?;
         self.storage.store_note(issuer_pubkey, &note_to_store)?;
-        if let Err(e) = self.avl_state.update(key_bytes, value_bytes) {
-            self.tree_dirty = true;
+        if let Err(e) = self.rebuild_tree_canonically() {
             tracing::error!(
-                "Note update stored but the live tree update failed; the tree is stale and will be rebuilt from storage before the next digest update: {:?}",
+                "Note update stored but the live tree rebuild failed; the tree is stale and will be rebuilt from storage before the next digest update: {:?}",
                 e
             );
-            return Err(NoteError::StorageError(e.to_string()));
+            return Err(e);
         }
         self.update_state();
         Ok(())
@@ -3769,14 +3773,17 @@ impl TrackerStateManager {
         })?;
 
         // Rebuild the committed tree from every note's confirmed value, in
-        // chronological order by note timestamp (same ordering as
-        // `rebuild_avl_tree`). Notes without a confirmed value are not part of
-        // the committed state.
+        // debt-key order (TR-19: the order every tree uses; see
+        // `populate_tree_from_storage`), so it reproduces the anchored digest
+        // whatever was raised locally since. Notes without a confirmed value
+        // are not part of the committed state.
         let mut notes_with_issuer = self
             .storage
             .get_all_notes_with_issuer()
             .map_err(|e| NoteError::StorageError(format!("Failed to get all notes: {:?}", e)))?;
-        notes_with_issuer.sort_by_key(|(_, note)| note.timestamp);
+        notes_with_issuer.sort_by_key(|(issuer, note)| {
+            Self::confirmation_key(issuer, &note.recipient_pubkey, &note.denomination)
+        });
 
         let mut committed_tree = basis_trees::BasisAvlTree::new().map_err(|e| {
             NoteError::StorageError(format!("Failed to create committed AVL tree: {:?}", e))
