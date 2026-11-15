@@ -2,6 +2,14 @@
 //!
 //! This module provides efficient storage and retrieval of IOU notes with secondary indices
 //! for fast lookups by issuer, recipient, and timestamp without full partition scans.
+//!
+//! Each storage type keeps the `fjall::Keyspace` it opens for as long as it keeps that keyspace's
+//! partitions. When the last handle to a keyspace is dropped, fjall 2 shuts the keyspace down even
+//! though its partitions are still in use: it stops the keyspace's flush and compaction workers
+//! and clears its file descriptor table. Reads served from memtables still work, but every read
+//! that reaches an on-disk segment then panics in lsm-tree ("should acquire file handle"), and
+//! memtables are never flushed. The reserve storage dropped its keyspace that way, and the tracker
+//! panicked on every start once its reserves had been flushed to disk (TR-22).
 
 use crate::{
     reserve_tracker::ExtendedReserveInfo, DenomKey, IouNote, NoteConfirmation, NoteError, NoteKey,
@@ -72,6 +80,9 @@ pub struct NoteStorage {
 #[derive(Clone)]
 pub struct ScannerMetadataStorage {
     partition: fjall::Partition,
+    /// The partition's keyspace, held for as long as the partition: dropping the last handle shuts
+    /// the keyspace down under its partitions (see the module documentation).
+    _keyspace: fjall::Keyspace,
 }
 
 /// A reserve box rejected by scanner admission control (issue #19), kept for
@@ -96,12 +107,18 @@ pub struct QuarantinedReserve {
 pub struct ReserveStorage {
     partition: fjall::Partition,
     quarantine_partition: fjall::Partition,
+    /// The partitions' keyspace, held for as long as the partitions: dropping the last handle
+    /// shuts the keyspace down under its partitions (see the module documentation).
+    _keyspace: fjall::Keyspace,
 }
 
 /// Database storage for tracker information
 #[derive(Clone)]
 pub struct TrackerStorage {
     partition: fjall::Partition,
+    /// The partition's keyspace, held for as long as the partition: dropping the last handle shuts
+    /// the keyspace down under its partitions (see the module documentation).
+    _keyspace: fjall::Keyspace,
 }
 
 /// Database storage for per-recipient acceptance policies
@@ -111,6 +128,9 @@ pub struct TrackerStorage {
 #[derive(Clone)]
 pub struct AcceptancePolicyStorage {
     partition: fjall::Partition,
+    /// The partition's keyspace, held for as long as the partition: dropping the last handle shuts
+    /// the keyspace down under its partitions (see the module documentation).
+    _keyspace: fjall::Keyspace,
 }
 
 /// Stored acceptance policy record
@@ -135,7 +155,10 @@ impl ScannerMetadataStorage {
             .open_partition("scanner_metadata", PartitionCreateOptions::default())
             .map_err(|e| NoteError::StorageError(format!("Failed to open partition: {}", e)))?;
 
-        Ok(Self { partition })
+        Ok(Self {
+            partition,
+            _keyspace: keyspace,
+        })
     }
 
     /// Store scan ID for a specific scan name
@@ -1506,6 +1529,7 @@ impl ReserveStorage {
         Ok(Self {
             partition,
             quarantine_partition,
+            _keyspace: keyspace,
         })
     }
 
@@ -1636,7 +1660,10 @@ impl TrackerStorage {
             .open_partition("tracker_metadata", PartitionCreateOptions::default())
             .map_err(|e| NoteError::StorageError(format!("Failed to open partition: {}", e)))?;
 
-        Ok(Self { partition })
+        Ok(Self {
+            partition,
+            _keyspace: keyspace,
+        })
     }
 
     /// Store tracker box information in the database
@@ -1730,7 +1757,10 @@ impl AcceptancePolicyStorage {
                 NoteError::StorageError(format!("Failed to open policy partition: {}", e))
             })?;
 
-        Ok(Self { partition })
+        Ok(Self {
+            partition,
+            _keyspace: keyspace,
+        })
     }
 
     /// Store a signed acceptance policy for a recipient
@@ -1856,5 +1886,262 @@ impl AcceptancePolicyStorage {
             }
         }
         Ok(policies)
+    }
+}
+
+/// TR-22: each storage that opens its own keyspace still reads its records once they are in
+/// on-disk segments, whether the segments were written before the storage was opened (as on a
+/// restart) or by the storage's own flush workers while it is open.
+#[cfg(test)]
+mod keyspace_lifetime_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Seals `partition`'s memtable and waits until a flush worker of the partition's keyspace
+    /// has written it to an on-disk segment and registered the segment.
+    fn flush_to_disk_segment(partition: &fjall::Partition, name: &str) {
+        let segments_before = partition.segment_count();
+        assert!(
+            partition.rotate_memtable().expect("rotate memtable"),
+            "{name}: the memtable is empty"
+        );
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while partition.segment_count() == segments_before {
+            assert!(
+                Instant::now() < deadline,
+                "{name}: the memtable was not flushed to an on-disk segment within 30 s \
+                 (the keyspace's flush workers are not running)"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Flushes the named partitions of the closed keyspace at `path` to on-disk segments, with a
+    /// keyspace handle held throughout, as fjall itself does once a memtable is full.
+    fn flush_closed_keyspace(path: &Path, partitions: &[&str]) {
+        let keyspace = Config::new(path).open().expect("open keyspace");
+        for name in partitions {
+            let partition = keyspace
+                .open_partition(name, PartitionCreateOptions::default())
+                .expect("open partition");
+            flush_to_disk_segment(&partition, name);
+        }
+    }
+
+    fn test_reserve(n: u8) -> ExtendedReserveInfo {
+        ExtendedReserveInfo::new(&[n; 32], &[2; 33], 1_000_000 * u64::from(n), None, 100, 0, None)
+    }
+
+    fn test_quarantined() -> QuarantinedReserve {
+        QuarantinedReserve {
+            box_id: hex::encode([0xee; 32]),
+            owner_pubkey: hex::encode([3; 33]),
+            denomination: "ERG".to_string(),
+            reason: "duplicate (owner, denomination)".to_string(),
+            quarantined_at: 1_700_000_000_000,
+        }
+    }
+
+    /// Reads every reserve and the quarantined box back, by a full scan and by key.
+    fn assert_reserves_readable(storage: &ReserveStorage, reserves: &[ExtendedReserveInfo]) {
+        let json = |r: &ExtendedReserveInfo| serde_json::to_value(r).expect("reserve as JSON");
+        let mut all = storage.get_all_reserves().expect("get_all_reserves");
+        all.sort_by(|a, b| a.box_id.cmp(&b.box_id));
+        let mut expected = reserves.to_vec();
+        expected.sort_by(|a, b| a.box_id.cmp(&b.box_id));
+        assert_eq!(
+            all.iter().map(json).collect::<Vec<_>>(),
+            expected.iter().map(json).collect::<Vec<_>>()
+        );
+        for reserve in reserves {
+            let stored = storage.get_reserve(&reserve.box_id).expect("get_reserve");
+            assert_eq!(stored.as_ref().map(json), Some(json(reserve)));
+        }
+
+        let quarantined = test_quarantined();
+        let all = storage.get_all_quarantined().expect("get_all_quarantined");
+        assert_eq!(
+            all.iter().map(|q| q.box_id.as_str()).collect::<Vec<_>>(),
+            [quarantined.box_id.as_str()]
+        );
+        let stored = storage
+            .get_quarantined(&quarantined.box_id)
+            .expect("get_quarantined")
+            .expect("the quarantined box");
+        assert_eq!(stored.reason, quarantined.reason);
+    }
+
+    /// The incident: the reserves reached on-disk segments, and the tracker then panicked on
+    /// every start reading them back (lsm-tree: "should acquire file handle").
+    #[test]
+    fn reserve_storage_reads_disk_segments_after_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reserves: Vec<_> = (1..=6).map(test_reserve).collect();
+        {
+            let storage = ReserveStorage::open(dir.path()).expect("open reserve storage");
+            for reserve in &reserves {
+                storage.store_reserve(reserve).expect("store_reserve");
+            }
+            storage
+                .store_quarantined(&test_quarantined())
+                .expect("store_quarantined");
+        }
+        flush_closed_keyspace(dir.path(), &["reserves", "quarantined_reserves"]);
+
+        let storage = ReserveStorage::open(dir.path()).expect("reopen reserve storage");
+        assert_reserves_readable(&storage, &reserves);
+    }
+
+    /// While the storage is open, its keyspace's flush workers write its memtables to on-disk
+    /// segments, and the records stay readable from there, then and after a reopen.
+    #[test]
+    fn reserve_storage_flushes_and_reads_its_own_disk_segments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let reserves: Vec<_> = (1..=6).map(test_reserve).collect();
+        let storage = ReserveStorage::open(dir.path()).expect("open reserve storage");
+        for reserve in &reserves {
+            storage.store_reserve(reserve).expect("store_reserve");
+        }
+        storage
+            .store_quarantined(&test_quarantined())
+            .expect("store_quarantined");
+        flush_to_disk_segment(&storage.partition, "reserves");
+        flush_to_disk_segment(&storage.quarantine_partition, "quarantined_reserves");
+        assert_reserves_readable(&storage, &reserves);
+
+        drop(storage);
+        let storage = ReserveStorage::open(dir.path()).expect("reopen reserve storage");
+        assert_reserves_readable(&storage, &reserves);
+    }
+
+    fn test_tracker_box(n: u8) -> TrackerBoxInfo {
+        TrackerBoxInfo {
+            box_id: hex::encode([n; 32]),
+            tracker_pubkey: hex::encode([2; 33]),
+            state_commitment: hex::encode([n; 33]),
+            last_verified_height: 1_000 + u64::from(n),
+            value: 1_000_000,
+            creation_height: 900,
+            tracker_nft_id: hex::encode([0x42; 32]),
+        }
+    }
+
+    /// Reads every tracker box back, by a full scan, by key and as the latest box.
+    fn assert_tracker_boxes_readable(storage: &TrackerStorage, boxes: &[TrackerBoxInfo]) {
+        let mut all = storage.get_all_tracker_boxes().expect("get_all_tracker_boxes");
+        all.sort_by(|a, b| a.box_id.cmp(&b.box_id));
+        let mut expected = boxes.to_vec();
+        expected.sort_by(|a, b| a.box_id.cmp(&b.box_id));
+        assert_eq!(all, expected);
+        for tracker_box in boxes {
+            let stored = storage
+                .get_tracker_box(&tracker_box.box_id)
+                .expect("get_tracker_box");
+            assert_eq!(stored.as_ref(), Some(tracker_box));
+        }
+        let latest = boxes
+            .iter()
+            .max_by_key(|b| b.last_verified_height)
+            .map(|b| b.box_id.clone());
+        assert_eq!(
+            storage
+                .get_latest_tracker_box_id()
+                .expect("get_latest_tracker_box_id"),
+            latest
+        );
+    }
+
+    #[test]
+    fn tracker_storage_reads_disk_segments_after_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let boxes: Vec<_> = (1..=3).map(test_tracker_box).collect();
+        {
+            let storage = TrackerStorage::open(dir.path()).expect("open tracker storage");
+            for tracker_box in &boxes {
+                storage
+                    .store_tracker_box(tracker_box)
+                    .expect("store_tracker_box");
+            }
+        }
+        flush_closed_keyspace(dir.path(), &["tracker_metadata"]);
+
+        let storage = TrackerStorage::open(dir.path()).expect("reopen tracker storage");
+        assert_tracker_boxes_readable(&storage, &boxes);
+    }
+
+    #[test]
+    fn tracker_storage_flushes_and_reads_its_own_disk_segments() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let boxes: Vec<_> = (1..=3).map(test_tracker_box).collect();
+        let storage = TrackerStorage::open(dir.path()).expect("open tracker storage");
+        for tracker_box in &boxes {
+            storage
+                .store_tracker_box(tracker_box)
+                .expect("store_tracker_box");
+        }
+        flush_to_disk_segment(&storage.partition, "tracker_metadata");
+        assert_tracker_boxes_readable(&storage, &boxes);
+
+        drop(storage);
+        let storage = TrackerStorage::open(dir.path()).expect("reopen tracker storage");
+        assert_tracker_boxes_readable(&storage, &boxes);
+    }
+
+    #[test]
+    fn acceptance_policy_storage_reads_disk_segments_after_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let recipients: [PubKey; 2] = [[2; 33], [3; 33]];
+        let policy = |i: usize| format!("{{\"policy\":{i}}}");
+        let signature = "ab".repeat(65);
+        {
+            let storage = AcceptancePolicyStorage::open(dir.path()).expect("open policy storage");
+            for (i, recipient) in recipients.iter().enumerate() {
+                storage
+                    .store_policy(recipient, &policy(i), &signature)
+                    .expect("store_policy");
+            }
+        }
+        flush_closed_keyspace(dir.path(), &["acceptance_policies"]);
+
+        let storage = AcceptancePolicyStorage::open(dir.path()).expect("reopen policy storage");
+        assert_eq!(
+            storage.list_policies().expect("list_policies").len(),
+            recipients.len()
+        );
+        for (i, recipient) in recipients.iter().enumerate() {
+            let stored = storage
+                .get_policy(recipient)
+                .expect("get_policy")
+                .expect("the stored policy");
+            assert_eq!(stored.policy_json, policy(i));
+            assert_eq!(stored.signature, signature);
+        }
+    }
+
+    #[test]
+    fn scanner_metadata_storage_reads_disk_segments_after_reopen() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        {
+            let storage = ScannerMetadataStorage::open(dir.path()).expect("open metadata storage");
+            storage
+                .store_scan_id("reserve_scan", 42)
+                .expect("store_scan_id");
+            storage
+                .store_blockchain_height(1_234_567, 1_700_000_000_000)
+                .expect("store_blockchain_height");
+        }
+        flush_closed_keyspace(dir.path(), &["scanner_metadata"]);
+
+        let storage = ScannerMetadataStorage::open(dir.path()).expect("reopen metadata storage");
+        assert_eq!(
+            storage.get_scan_id("reserve_scan").expect("get_scan_id"),
+            Some(42)
+        );
+        assert_eq!(
+            storage
+                .get_blockchain_height()
+                .expect("get_blockchain_height"),
+            Some((1_234_567, 1_700_000_000_000))
+        );
     }
 }
